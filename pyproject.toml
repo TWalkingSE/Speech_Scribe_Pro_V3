@@ -6,6 +6,9 @@ requires-python = ">=3.10"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A captura padrão troca a saída de erros do processo a cada teste. O FFmpeg do Qt escreve nela em
+# outra thread e, na troca, já gravou o próprio log por cima do banco de testes aberto em seguida.
+addopts = "--capture=sys"
 markers = [
     "slow: marca testes lentos (deselect com -m 'not slow')",
     "gpu: marca testes que requerem GPU",

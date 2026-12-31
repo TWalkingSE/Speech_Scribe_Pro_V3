@@ -25,7 +25,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from speech_scribe.core.config import AppConfig
+from speech_scribe.core.config import LANGUAGES, WHISPER_MODELS, AppConfig
+from speech_scribe.core.exceptions import TranscriptionCancelled
+from speech_scribe.core.exporters import get_export_manager
+from speech_scribe.core.i18n import get_i18n
+from speech_scribe.core.timed_text import render
+from speech_scribe.core.transcription import TranscriptionOptions
+from speech_scribe.gui.export_dialog import csv_delimiter
+from speech_scribe.gui.threads import ThreadKeeper
+from speech_scribe.utils.files import unique_path
 from speech_scribe.utils.logger import logger
 
 
@@ -78,6 +86,7 @@ class BatchItem:
         self.progress = 0
         self.result = None
         self.error = None
+        self.record_id = None  # registro no histórico, depois de aberto para conferir
 
     @property
     def filename(self) -> str:
@@ -85,129 +94,41 @@ class BatchItem:
 
 
 class BatchWorker(QThread):
-    """Worker thread para processamento em lote"""
-    item_started = pyqtSignal(int)  # index
-    item_progress = pyqtSignal(int, int)  # index, progress
-    item_completed = pyqtSignal(int, dict)  # index, result
-    item_error = pyqtSignal(int, str)  # index, error
+    """Worker thread para processamento em lote. Os sinais levam o próprio item."""
+    item_started = pyqtSignal(object)
+    item_progress = pyqtSignal(object, int)
+    item_completed = pyqtSignal(object, dict)
+    item_error = pyqtSignal(object, str)
     batch_completed = pyqtSignal()
 
-    def __init__(self, items: list, engine, model: str, language: str,
-                 diarization=None, enable_diarization=False):
+    def __init__(self, items: list, engine, options: TranscriptionOptions, diarization=None):
         super().__init__()
         self.items = items
         self.engine = engine
-        self.model = model
-        self.language = language
+        self.options = options
         self.diarization = diarization
-        self.enable_diarization = enable_diarization
         self._is_cancelled = False
 
     def run(self):
-        """Processa todos os itens da fila usando lógica direta do faster-whisper"""
-        import time
-
-        # Carregar modelo uma vez para todo o lote
-        model = self.engine.load_model(self.model)
-        if not model:
-            for i in range(len(self.items)):
-                self.item_error.emit(i, "Falha ao carregar modelo")
-            self.batch_completed.emit()
-            return
-
-        transcribe_kwargs = {
-            'language': None if self.language == "auto" else self.language,
-            'vad_filter': True,
-            'word_timestamps': True,
-            'beam_size': self.engine.hardware.optimizations['beam_size'],
-            'best_of': self.engine.hardware.optimizations['best_of'],
-            'condition_on_previous_text': False,
-        }
-
-        for i, item in enumerate(self.items):
+        """Processa os itens um a um. O modelo fica em cache no engine."""
+        for item in self.items:
             if self._is_cancelled:
                 break
-
-            self.item_started.emit(i)
-
+            self.item_started.emit(item)
             try:
-                start_time = time.time()
-
-                # Diarização opcional
-                speaker_segments = []
-                if self.enable_diarization and self.diarization and self.diarization.available:
-                    self.item_progress.emit(i, 10)
-                    speaker_segments = self.diarization.process_diarization(item.file_path)
-                    self.item_progress.emit(i, 30)
-
-                if self._is_cancelled:
-                    break
-
-                # Transcrição direta com progresso
-                self.item_progress.emit(i, 35)
-
-                # Obter duração do áudio
-                audio_duration = 0.0
-                try:
-                    import librosa
-                    audio_duration = librosa.get_duration(path=item.file_path)
-                except Exception:
-                    pass
-
-                segments_generator, info = model.transcribe(item.file_path, **transcribe_kwargs)
-
-                segments_list = []
-                for segment in segments_generator:
-                    if self._is_cancelled:
-                        break
-                    segments_list.append(segment)
-
-                    # Progresso baseado no timestamp
-                    if audio_duration > 0:
-                        seg_progress = int((segment.end / audio_duration) * 55)  # 35-90%
-                        self.item_progress.emit(i, min(90, 35 + seg_progress))
-
-                if self._is_cancelled:
-                    break
-
-                processing_time = time.time() - start_time
-                full_text = ' '.join([seg.text for seg in segments_list])
-
-                result = {
-                    'text': full_text,
-                    'segments': [
-                        {
-                            'start': seg.start,
-                            'end': seg.end,
-                            'text': seg.text,
-                            'words': seg.words if hasattr(seg, 'words') else []
-                        }
-                        for seg in segments_list
-                    ],
-                    'language': info.language,
-                    'duration': info.duration,
-                    'processing_time': processing_time,
-                    'model_used': self.model,
-                    'device_used': self.engine.hardware.optimizations['device'],
-                }
-
-                self.item_progress.emit(i, 92)
-
-                # Combinar com diarização
-                if speaker_segments and 'segments' in result:
-                    enhanced_segments = self.diarization.merge_with_transcription(
-                        result['segments'], speaker_segments
-                    )
-                    result['segments'] = enhanced_segments
-                    result['diarization_enabled'] = True
-                else:
-                    result['diarization_enabled'] = False
-
-                self.item_progress.emit(i, 100)
-                self.item_completed.emit(i, result)
-
+                result = self.engine.transcribe(
+                    item.file_path,
+                    self.options,
+                    diarizer=self.diarization,
+                    on_progress=lambda value, item=item: self.item_progress.emit(item, value),
+                    is_cancelled=lambda: self._is_cancelled,
+                )
+            except TranscriptionCancelled:
+                break
             except Exception as e:
-                self.item_error.emit(i, str(e))
+                self.item_error.emit(item, str(e))
+            else:
+                self.item_completed.emit(item, result)
 
         self.batch_completed.emit()
 
@@ -219,12 +140,15 @@ class BatchWorker(QThread):
 class BatchProcessorWidget(QWidget):
     """Widget para processamento em lote"""
 
+    item_opened = pyqtSignal(object)  # BatchItem concluído, para conferir na aba principal
+
     def __init__(self, engine, diarization=None, parent=None):
         super().__init__(parent)
         self.engine = engine
         self.diarization = diarization
         self.items = []
         self.worker = None
+        self.threads = ThreadKeeper()
         self.config = AppConfig()
 
         self._init_ui()
@@ -240,9 +164,11 @@ class BatchProcessorWidget(QWidget):
         self.file_list = DropListWidget(self.config.supported_formats)
         self.file_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.file_list.files_dropped.connect(self._on_files_dropped)
+        self.file_list.itemDoubleClicked.connect(self._open_item)
         files_layout.addWidget(self.file_list)
 
-        drop_hint = QLabel("💡 Arraste arquivos ou pastas para cá")
+        drop_hint = QLabel(f"💡 Arraste arquivos ou pastas para cá. {get_i18n().t('batch_open_tip')}.")
+        drop_hint.setWordWrap(True)
         drop_hint.setStyleSheet("color: #888; font-style: italic; padding: 2px;")
         files_layout.addWidget(drop_hint)
 
@@ -268,17 +194,22 @@ class BatchProcessorWidget(QWidget):
 
         config_layout.addWidget(QLabel("Modelo:"))
         self.model_combo = QComboBox()
-        self.model_combo.addItems(["large-v3", "large-v2", "medium", "small", "base", "tiny"])
+        self.model_combo.addItems(WHISPER_MODELS)
+        self.model_combo.setCurrentText("large-v3")
         config_layout.addWidget(self.model_combo)
 
         config_layout.addWidget(QLabel("Idioma:"))
         self.language_combo = QComboBox()
-        self.language_combo.addItems(["auto", "pt", "en", "es", "fr", "de", "it", "ja", "zh"])
+        self.language_combo.addItems(LANGUAGES)
         config_layout.addWidget(self.language_combo)
 
         self.diarization_check = QCheckBox("Diarização")
-        self.diarization_check.setEnabled(self.diarization and self.diarization.available)
+        self.diarization_check.setEnabled(bool(self.diarization and self.diarization.available))
         config_layout.addWidget(self.diarization_check)
+
+        self.timestamps_check = QCheckBox(get_i18n().t("export_times"))
+        self.timestamps_check.setChecked(True)
+        config_layout.addWidget(self.timestamps_check)
 
         config_layout.addStretch()
         layout.addWidget(config_group)
@@ -362,7 +293,8 @@ class BatchProcessorWidget(QWidget):
 
     def _add_item(self, file_path: str):
         """Adiciona um item à lista"""
-        # Evitar duplicatas
+        # Evitar duplicatas: arrastado, o mesmo arquivo vem com / em vez de \
+        file_path = str(Path(file_path))
         for item in self.items:
             if item.file_path == file_path:
                 return
@@ -378,15 +310,16 @@ class BatchProcessorWidget(QWidget):
 
     def _remove_selected(self):
         """Remove itens selecionados"""
-        for item in self.file_list.selectedItems():
-            index = item.data(Qt.ItemDataRole.UserRole)
-            if index < len(self.items):
-                self.items[index] = None
-            self.file_list.takeItem(self.file_list.row(item))
-
-        # Limpar Nones
-        self.items = [i for i in self.items if i is not None]
+        selected = {item.data(Qt.ItemDataRole.UserRole) for item in self.file_list.selectedItems()}
+        self.items = [item for i, item in enumerate(self.items) if i not in selected]
         self._refresh_list()
+        self._update_progress()
+
+    def _open_item(self, list_item):
+        """Envia um resultado para conferência na aba principal"""
+        item = self.items[list_item.data(Qt.ItemDataRole.UserRole)]
+        if item.result:
+            self.item_opened.emit(item)
 
     def _clear_list(self):
         """Limpa toda a lista"""
@@ -433,10 +366,12 @@ class BatchProcessorWidget(QWidget):
         self.worker = BatchWorker(
             pending_items,
             self.engine,
-            self.model_combo.currentText(),
-            self.language_combo.currentText(),
+            TranscriptionOptions(
+                model=self.model_combo.currentText(),
+                language=self.language_combo.currentText(),
+                diarize=self.diarization_check.isChecked(),
+            ),
             self.diarization,
-            self.diarization_check.isChecked()
         )
 
         self.worker.item_started.connect(self._on_item_started)
@@ -445,103 +380,94 @@ class BatchProcessorWidget(QWidget):
         self.worker.item_error.connect(self._on_item_error)
         self.worker.batch_completed.connect(self._on_batch_completed)
 
-        self.start_btn.setEnabled(False)
-        self.cancel_btn.setEnabled(True)
+        self._set_running(True)
         self.status_label.setText("Processando...")
+        self.threads.start(self.worker)
 
-        self.worker.start()
+    def _set_running(self, running: bool):
+        """A lista não muda durante o processamento"""
+        self.cancel_btn.setEnabled(running)
+        for button in (self.start_btn, self.remove_btn, self.clear_btn):
+            button.setEnabled(not running)
 
     def _cancel_processing(self):
         """Cancela processamento"""
         if self.worker:
             self.worker.cancel()
+            self.cancel_btn.setEnabled(False)
             self.status_label.setText("Cancelando...")
 
-    def _on_item_started(self, index: int):
+    def _on_item_started(self, item: BatchItem):
         """Callback quando item inicia"""
-        if index < len(self.items):
-            self.items[index].status = "processing"
-            self._refresh_list()
-            self.status_label.setText(f"Processando: {self.items[index].filename}")
+        item.status = "processing"
+        self.current_progress.setValue(0)
+        self._refresh_list()
+        self.status_label.setText(f"Processando: {item.filename}")
 
-    def _on_item_progress(self, index: int, progress: int):
+    def _on_item_progress(self, item: BatchItem, progress: int):
         """Callback de progresso do item"""
+        item.progress = progress
         self.current_progress.setValue(progress)
 
-    def _on_item_completed(self, index: int, result: dict):
+    def _on_item_completed(self, item: BatchItem, result: dict):
         """Callback quando item completa"""
-        if index < len(self.items):
-            self.items[index].status = "completed"
-            self.items[index].result = result
-            self.items[index].progress = 100
-            self._refresh_list()
-            self._update_progress()
-            logger.info(f"Batch: {self.items[index].filename} concluído")
+        item.status = "completed"
+        item.result = result
+        item.progress = 100
+        self._refresh_list()
+        self._update_progress()
+        logger.info(f"Batch: {item.filename} concluído")
 
-    def _on_item_error(self, index: int, error: str):
+    def _on_item_error(self, item: BatchItem, error: str):
         """Callback quando item falha"""
-        if index < len(self.items):
-            self.items[index].status = "error"
-            self.items[index].error = error
-            self._refresh_list()
-            self._update_progress()
-            logger.error(f"Batch: {self.items[index].filename} erro: {error}")
+        item.status = "error"
+        item.error = error
+        self._refresh_list()
+        self._update_progress()
+        logger.error(f"Batch: {item.filename} erro: {error}")
 
     def _on_batch_completed(self):
-        """Callback quando lote completa"""
-        self.start_btn.setEnabled(True)
-        self.cancel_btn.setEnabled(False)
-        self.export_all_btn.setEnabled(True)
+        """Callback quando lote completa ou é cancelado"""
+        for item in self.items:
+            if item.status == "processing":  # interrompido: pode ser processado de novo
+                item.status = "pending"
+        self._refresh_list()
+        self._set_running(False)
 
-        completed = sum(1 for i in self.items if i.status == "completed")
-        errors = sum(1 for i in self.items if i.status == "error")
+        completed_items = [i for i in self.items if i.status == "completed" and i.result]
+        error_items = [i for i in self.items if i.status == "error"]
+        no_speakers = [i for i in completed_items if i.result.get('diarization_error')]
+        pending = sum(1 for i in self.items if i.status == "pending")
+        self.export_all_btn.setEnabled(bool(completed_items))
 
-        self.status_label.setText(f"Concluído! ✅ {completed} sucesso, ❌ {errors} erros")
+        lines = [f"✅ Sucesso: {len(completed_items)}", f"❌ Erros: {len(error_items)}"]
+        if pending:
+            lines.append(f"⏳ Não processados: {pending}")
+        if completed_items:
+            lines += ["", self._auto_save_consolidated(completed_items)]
+        if error_items:
+            lines += ["", "Arquivos com erro:"]
+            lines += [f"  • {i.filename}: {i.error}" for i in error_items]
+        if no_speakers:
+            lines += ["", get_i18n().t("diarization_failed")]
+            lines += [f"  • {i.filename}: {i.result['diarization_error']}" for i in no_speakers]
 
-        # Auto-salvar todas as transcrições em um único arquivo
-        if completed > 0:
-            self._auto_save_consolidated()
+        title = "Processamento Cancelado" if pending else "Processamento Concluído"
+        self.status_label.setText(f"{title}: ✅ {len(completed_items)} sucesso, ❌ {len(error_items)} erros")
+        QMessageBox.information(self, title, "\n".join(lines))
 
-        error_details = ""
-        if errors > 0:
-            error_items = [i for i in self.items if i.status == "error"]
-            error_details = "\n\nArquivos com erro:\n" + "\n".join(
-                f"  • {i.filename}: {i.error}" for i in error_items
-            )
-
-        QMessageBox.information(
-            self,
-            "Processamento Concluído",
-            f"Processamento em lote concluído!\n\n"
-            f"✅ Sucesso: {completed}\n❌ Erros: {errors}"
-            f"{error_details}"
-        )
-
-    def _auto_save_consolidated(self):
-        """Salva automaticamente todas as transcrições em um único arquivo consolidado"""
+    def _auto_save_consolidated(self, completed_items: list) -> str:
+        """Salva tudo em um único arquivo, na pasta do primeiro áudio. Retorna o aviso."""
+        from datetime import datetime
+        folder = Path(completed_items[0].file_path).parent
+        output_file = folder / f"transcricoes_lote_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
         try:
-            completed_items = [i for i in self.items if i.status == "completed" and i.result]
-            if not completed_items:
-                return
-
-            # Usar pasta do primeiro arquivo como destino padrão
-            first_file = Path(completed_items[0].file_path)
-            output_dir = first_file.parent
-
-            from datetime import datetime
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            output_file = output_dir / f"transcricoes_lote_{timestamp}.txt"
-
-            content = self._build_consolidated_content(completed_items)
-            output_file.write_text(content, encoding='utf-8')
-
-            self.status_label.setText(
-                f"Concluído! ✅ {len(completed_items)} transcrições salvas em: {output_file.name}"
-            )
-            logger.info(f"Batch: Transcrições consolidadas salvas em {output_file}")
-
-        except Exception as e:
+            output_file.write_text(self._build_consolidated_content(completed_items), encoding='utf-8')
+        except OSError as e:
             logger.error(f"Erro ao auto-salvar transcrições: {e}")
+            return f"⚠️ Não foi possível salvar em {folder}: {e}\nUse 'Exportar Todos'."
+        logger.info(f"Batch: Transcrições consolidadas salvas em {output_file}")
+        return f"Transcrições salvas em:\n{output_file}"
 
     def _build_consolidated_content(self, completed_items: list) -> str:
         """
@@ -558,7 +484,11 @@ class BatchProcessorWidget(QWidget):
         separator = "=" * 60
 
         for item in completed_items:
-            text = item.result.get('text', '').strip()
+            segments = item.result.get('segments')
+            if segments and self.timestamps_check.isChecked():
+                text = render(segments)
+            else:
+                text = item.result.get('text', '').strip()
             path = item.file_path
 
             parts.append(f"Caminho: {path}")
@@ -579,7 +509,10 @@ class BatchProcessorWidget(QWidget):
             return
 
         from PyQt6.QtWidgets import QInputDialog
-        formats = ["TXT (consolidado)", "SRT (individual por arquivo)", "VTT (individual por arquivo)", "JSON (individual por arquivo)"]
+        formats = ["TXT (consolidado)"] + [
+            f"{fmt} (individual por arquivo)"
+            for fmt in ("TXT", "DOCX", "SRT", "VTT", "HTML", "CSV", "JSON")
+        ]
         selected, ok = QInputDialog.getItem(
             self, "Formato de Exportação", "Selecione o formato:", formats, 0, False
         )
@@ -589,12 +522,8 @@ class BatchProcessorWidget(QWidget):
 
         if "consolidado" in selected:
             self._export_consolidated_txt(completed_items)
-        elif "SRT" in selected:
-            self._export_individual(completed_items, "srt")
-        elif "VTT" in selected:
-            self._export_individual(completed_items, "vtt")
-        elif "JSON" in selected:
-            self._export_individual(completed_items, "json")
+        else:
+            self._export_individual(completed_items, selected.split()[0].lower())
 
     def _export_consolidated_txt(self, completed_items: list):
         """Exporta todas as transcrições em um único TXT"""
@@ -619,78 +548,25 @@ class BatchProcessorWidget(QWidget):
         if not output_dir:
             return
 
-        output_path = Path(output_dir)
-        count = 0
-
+        manager = get_export_manager()
+        errors = []
         for item in completed_items:
-            result = item.result
-            segments = result.get('segments', [])
-            base_name = Path(item.file_path).stem
-            file_out = output_path / f"{base_name}.{fmt}"
+            # unique_path: dois áudios de mesmo nome não podem apagar o resultado um do outro
+            target = unique_path(Path(output_dir) / f"{Path(item.file_path).stem}.{fmt}")
+            outcome = manager.export(
+                item.result, target, fmt,
+                include_timestamps=self.timestamps_check.isChecked(),
+                include_metadata=True,
+                mark_doubts=True,
+                delimiter=csv_delimiter(),
+            )
+            if not outcome.success:
+                errors.append(f"  • {item.filename}: {outcome.error}")
 
-            try:
-                if fmt == "srt":
-                    content = self._build_srt(segments)
-                elif fmt == "vtt":
-                    content = self._build_vtt(segments)
-                elif fmt == "json":
-                    import json
-                    content = json.dumps(result, ensure_ascii=False, indent=2)
-                else:
-                    content = result.get('text', '')
-
-                file_out.write_text(content, encoding='utf-8')
-                count += 1
-            except Exception as e:
-                logger.error(f"Erro ao exportar {base_name}.{fmt}: {e}")
-
-        QMessageBox.information(self, "Exportação Concluída",
-            f"{count} arquivos .{fmt} exportados para:\n{output_dir}")
+        count = len(completed_items) - len(errors)
+        message = f"{count} arquivos .{fmt} exportados para:\n{output_dir}"
+        if errors:
+            QMessageBox.warning(self, "Exportação Concluída", message + "\n\nCom erro:\n" + "\n".join(errors))
+        else:
+            QMessageBox.information(self, "Exportação Concluída", message)
         logger.info(f"Batch {fmt.upper()}: {count} arquivos exportados para {output_dir}")
-
-    @staticmethod
-    def _build_srt(segments: list) -> str:
-        """Gera conteúdo SRT a partir de segmentos"""
-        lines = []
-        for i, seg in enumerate(segments, 1):
-            start = seg.get('start', 0)
-            end = seg.get('end', 0)
-            text = seg.get('text', '').strip()
-            lines.append(str(i))
-            lines.append(f"{BatchProcessorWidget._fmt_srt_time(start)} --> {BatchProcessorWidget._fmt_srt_time(end)}")
-            lines.append(text)
-            lines.append("")
-        return "\n".join(lines)
-
-    @staticmethod
-    def _build_vtt(segments: list) -> str:
-        """Gera conteúdo VTT a partir de segmentos"""
-        lines = ["WEBVTT", ""]
-        for seg in segments:
-            start = seg.get('start', 0)
-            end = seg.get('end', 0)
-            text = seg.get('text', '').strip()
-            lines.append(f"{BatchProcessorWidget._fmt_vtt_time(start)} --> {BatchProcessorWidget._fmt_vtt_time(end)}")
-            lines.append(text)
-            lines.append("")
-        return "\n".join(lines)
-
-    @staticmethod
-    def _fmt_srt_time(seconds: float) -> str:
-        h = int(seconds // 3600)
-        m = int((seconds % 3600) // 60)
-        s = int(seconds % 60)
-        ms = int((seconds % 1) * 1000)
-        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-    @staticmethod
-    def _fmt_vtt_time(seconds: float) -> str:
-        h = int(seconds // 3600)
-        m = int((seconds % 3600) // 60)
-        s = int(seconds % 60)
-        ms = int((seconds % 1) * 1000)
-        return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
-
-    def get_results(self) -> list:
-        """Retorna lista de resultados"""
-        return [i.result for i in self.items if i.status == "completed" and i.result]

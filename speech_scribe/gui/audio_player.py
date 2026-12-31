@@ -6,10 +6,14 @@
 Player de áudio integrado com sincronização de timestamps
 """
 
+import math
+
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QWidget
+from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QWidget
 
+from speech_scribe.core.i18n import get_i18n
+from speech_scribe.core.timed_text import format_clock
 from speech_scribe.utils.logger import logger
 
 
@@ -22,8 +26,10 @@ class AudioPlayerWidget(QWidget):
         self.player = QMediaPlayer()
         self.player.setAudioOutput(self.audio_output)
         self.duration = 0
-        self.segments = []
         self.on_position_changed_callback = None
+        self._pending_seek = None  # posição pedida antes de o arquivo abrir
+        self._range = None  # trecho em reprodução: (início, fim) em ms
+        self._range_entered = False
 
         self._init_ui()
         self._connect_signals()
@@ -37,7 +43,7 @@ class AudioPlayerWidget(QWidget):
         self.play_btn = QPushButton()
         self.play_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
         self.play_btn.setFixedSize(32, 32)
-        self.play_btn.setToolTip("Play/Pause (Espaço)")
+        self.play_btn.setToolTip(get_i18n().t("player_play_tip"))
 
         # Botão Stop
         self.stop_btn = QPushButton()
@@ -49,12 +55,12 @@ class AudioPlayerWidget(QWidget):
         self.back_btn = QPushButton()
         self.back_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaSkipBackward))
         self.back_btn.setFixedSize(32, 32)
-        self.back_btn.setToolTip("Voltar 5s")
+        self.back_btn.setToolTip(get_i18n().t("player_back_tip"))
 
         self.forward_btn = QPushButton()
         self.forward_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaSkipForward))
         self.forward_btn.setFixedSize(32, 32)
-        self.forward_btn.setToolTip("Avançar 5s")
+        self.forward_btn.setToolTip(get_i18n().t("player_forward_tip"))
 
         # Slider de posição
         self.position_slider = QSlider(Qt.Orientation.Horizontal)
@@ -62,8 +68,15 @@ class AudioPlayerWidget(QWidget):
         self.position_slider.setToolTip("Posição do áudio")
 
         # Labels de tempo
-        self.time_label = QLabel("00:00 / 00:00")
+        self.time_label = QLabel("00:00:00 / 00:00:00")
         self.time_label.setMinimumWidth(100)
+
+        # Velocidade
+        self.speed_combo = QComboBox()
+        for speed in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0):
+            self.speed_combo.addItem(f"{speed:g}x", speed)
+        self.speed_combo.setCurrentText("1x")
+        self.speed_combo.setToolTip(get_i18n().t("playback_speed"))
 
         # Slider de volume
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
@@ -82,6 +95,7 @@ class AudioPlayerWidget(QWidget):
         layout.addWidget(self.forward_btn)
         layout.addWidget(self.position_slider, 1)
         layout.addWidget(self.time_label)
+        layout.addWidget(self.speed_combo)
         layout.addWidget(self.volume_label)
         layout.addWidget(self.volume_slider)
 
@@ -94,10 +108,17 @@ class AudioPlayerWidget(QWidget):
 
         self.position_slider.sliderMoved.connect(self.set_position)
         self.volume_slider.valueChanged.connect(self.set_volume)
+        self.speed_combo.currentIndexChanged.connect(
+            lambda: self.player.setPlaybackRate(self.speed_combo.currentData())
+        )
 
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.playbackStateChanged.connect(self._on_state_changed)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self.player.errorOccurred.connect(
+            lambda _error, message: logger.warning(f"Player de áudio: {message}")
+        )
 
         # Inicializar volume (PyQt6: escala 0.0–1.0)
         self.audio_output.setVolume(0.7)
@@ -105,18 +126,23 @@ class AudioPlayerWidget(QWidget):
     def load_file(self, file_path: str):
         """Carrega arquivo de áudio/vídeo"""
         try:
+            self._pending_seek = None
             url = QUrl.fromLocalFile(file_path)
             self.player.setSource(url)
             logger.info(f"Áudio carregado: {file_path}")
         except Exception as e:
             logger.error(f"Erro ao carregar áudio: {e}")
 
-    def set_segments(self, segments: list):
-        """Define segmentos para sincronização"""
-        self.segments = segments
+    def play_range(self, start: float, end: float):
+        """Toca só um trecho e pausa no fim dele"""
+        self.seek_to_time(start)
+        self._range = (int(start * 1000) - 500, math.ceil(end * 1000))
+        self._range_entered = False
+        self.player.play()
 
     def toggle_play(self):
         """Alterna entre play e pause"""
+        self._range = None
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         else:
@@ -124,15 +150,18 @@ class AudioPlayerWidget(QWidget):
 
     def stop(self):
         """Para reprodução"""
+        self._range = None
         self.player.stop()
 
     def skip(self, ms: int):
         """Pula posição em milissegundos"""
+        self._range = None
         new_pos = max(0, min(self.player.position() + ms, self.duration))
         self.player.setPosition(new_pos)
 
     def set_position(self, position: int):
         """Define posição do player"""
+        self._range = None
         self.player.setPosition(position)
 
     def set_volume(self, volume: int):
@@ -150,13 +179,36 @@ class AudioPlayerWidget(QWidget):
 
     def seek_to_time(self, seconds: float):
         """Vai para um timestamp específico em segundos"""
-        self.player.setPosition(int(seconds * 1000))
+        self._range = None
+        # Arredonda para cima: um milissegundo a menos cairia na frase anterior
+        position = math.ceil(seconds * 1000)
+        if self.player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia:
+            self._pending_seek = position
+        else:
+            self.player.setPosition(position)
+
+    def _on_media_status_changed(self, status):
+        """Aplica a posição pedida enquanto o arquivo ainda abria"""
+        if self._pending_seek is not None and status in (
+            QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia
+        ):
+            position, self._pending_seek = self._pending_seek, None
+            self.player.setPosition(position)
 
     def _on_position_changed(self, position: int):
         """Callback quando posição muda"""
         if not self.position_slider.isSliderDown():
             self.position_slider.setValue(position)
         self._update_time_label()
+
+        if self._range:
+            begin, end = self._range
+            # A posição de antes do salto ainda pode chegar aqui: só conta depois de entrar no trecho
+            if begin <= position < end:
+                self._range_entered = True
+            elif self._range_entered:
+                self._range = None
+                self.player.pause()
 
         # Callback externo para sincronização
         if self.on_position_changed_callback:
@@ -180,20 +232,7 @@ class AudioPlayerWidget(QWidget):
         pos = self.player.position()
         dur = self.duration
 
-        pos_str = f"{pos // 60000:02d}:{(pos // 1000) % 60:02d}"
-        dur_str = f"{dur // 60000:02d}:{(dur // 1000) % 60:02d}"
+        pos_str = format_clock(pos // 1000)
+        dur_str = format_clock(dur // 1000)
 
         self.time_label.setText(f"{pos_str} / {dur_str}")
-
-    def get_current_segment_index(self) -> int:
-        """Retorna índice do segmento atual baseado na posição"""
-        if not self.segments:
-            return -1
-
-        current_time = self.player.position() / 1000.0
-
-        for i, seg in enumerate(self.segments):
-            if seg.get('start', 0) <= current_time <= seg.get('end', 0):
-                return i
-
-        return -1

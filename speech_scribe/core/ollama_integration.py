@@ -6,12 +6,14 @@
 Módulo para integração com modelos Ollama locais atualizados
 """
 
+import json
 import logging
+import re
 import subprocess
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
@@ -20,6 +22,7 @@ from speech_scribe.core.exceptions import (
     OllamaModelNotFoundError,
     OllamaNotAvailableError,
     OllamaRequestError,
+    TranscriptionCancelled,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,7 +37,7 @@ class OllamaModel(Enum):
 @dataclass
 class OllamaConfig:
     """Configurações para Ollama - Otimizadas para análise de transcrições"""
-    base_url: str = "http://localhost:11434"
+    base_url: str = "http://127.0.0.1:11434"  # "localhost" tenta IPv6 antes e custa 2 s por chamada no Windows
     timeout: int = 180  # Maior timeout para análises complexas
     temperature: float = 0.7
     max_tokens: int = 4096
@@ -57,7 +60,8 @@ class OllamaConfig:
             "keywords": {"temperature": 0.3, "max_tokens": 1024},
             "qa": {"temperature": 0.6, "max_tokens": 3072},
             "correction": {"temperature": 0.2, "max_tokens": 4096},
-            "reasoning": {"temperature": 0.4, "max_tokens": 4096}
+            "reasoning": {"temperature": 0.4, "max_tokens": 4096},
+            "minutes": {"temperature": 0.2, "max_tokens": 4096}
         }
 
 
@@ -73,12 +77,6 @@ class OllamaManager:
         self._model_details_cache: Dict[str, Dict[str, Any]] = {}
         self._gpu_detected = False
 
-        # Mapear engines para modelos conhecidos
-        self.model_mapping = {
-            "ollama_gpt_oss": OllamaModel.GPT_OSS.value,
-            "ollama_deepseek": OllamaModel.DEEPSEEK_R1.value
-        }
-
         # Mapeamento de tipo de análise para modelo ideal (usado apenas no modo Auto)
         self.analysis_model_preference = {
             "general": OllamaModel.GPT_OSS.value,
@@ -87,25 +85,9 @@ class OllamaManager:
             "sentiment": OllamaModel.DEEPSEEK_R1.value,
             "reasoning": OllamaModel.DEEPSEEK_R1.value,
             "qa": OllamaModel.DEEPSEEK_R1.value,
-            "correction": OllamaModel.GPT_OSS.value
-        }
-
-        # Descrições dos modelos conhecidos (modelos não listados aqui ainda funcionam)
-        self.model_descriptions = {
-            OllamaModel.GPT_OSS.value: {
-                "name": "GPT-OSS 20B",
-                "description": "Modelo open-source equilibrado para análises gerais, resumos e extração de informações",
-                "strengths": ["Resumos", "Extração de keywords", "Análise geral", "Correção de texto"],
-                "recommended_for": "Análise geral de transcrições, resumos e extração de informações",
-                "best_for_analysis": ["general", "summary", "keywords", "correction"]
-            },
-            OllamaModel.DEEPSEEK_R1.value: {
-                "name": "DeepSeek R1 14B (Qwen Distill)",
-                "description": "Modelo especializado em raciocínio profundo, ideal para análises complexas e inferências",
-                "strengths": ["Raciocínio lógico", "Análise de sentimento", "Inferências", "Perguntas complexas"],
-                "recommended_for": "Análise de sentimento, raciocínio e perguntas que requerem pensamento profundo",
-                "best_for_analysis": ["sentiment", "reasoning", "qa"]
-            }
+            "correction": OllamaModel.GPT_OSS.value,
+            "minutes": OllamaModel.GPT_OSS.value,
+            "investigation": OllamaModel.GPT_OSS.value
         }
 
     def _detect_gpu(self):
@@ -308,11 +290,23 @@ class OllamaManager:
         temperature: float,
         num_predict: int,
         num_ctx: int,
+        response_format: Optional[dict] = None,
+        think: bool = True,
     ) -> Dict[str, Any]:
-        """Executa uma requisição única ao endpoint generate do Ollama."""
+        """
+        Executa uma requisição única ao endpoint generate do Ollama.
+
+        Args:
+            response_format: Esquema JSON que a resposta deve seguir
+            think: False desliga o raciocínio prévio dos modelos que o têm
+        """
+        extra: Dict[str, Any] = {"format": response_format} if response_format else {}
+        if not think:
+            extra["think"] = False
         response = requests.post(
             f"{self.config.base_url}/api/generate",
             json={
+                **extra,
                 "model": model_name,
                 "prompt": prompt,
                 "stream": self.config.stream,
@@ -612,9 +606,13 @@ Texto corrigido:
             if self.is_model_available(model) and model not in candidates:
                 candidates.append(model)
 
-        for model in self.available_models:
-            if model not in candidates:
-                candidates.append(model)
+        # Demais modelos: do maior para o menor. Os de OCR, imagem e embedding não servem.
+        others = [
+            m for m in self.available_models
+            if m not in candidates and not re.search(r'ocr|embed|image|bge|minilm', m, re.IGNORECASE)
+        ]
+        others.sort(key=lambda m: self._get_model_size_gb(m) or 0, reverse=True)
+        candidates += others
 
         best_model = self._choose_best_fit_model(candidates)
         if best_model:
@@ -633,63 +631,38 @@ Texto corrigido:
         """Retorna o modelo mais adequado para um tipo específico de análise"""
         return self.get_best_available_model(analysis_type)
 
-    def pull_model(self, model_name: str) -> bool:
-        """Baixa um modelo do Ollama"""
-        try:
-            logger.info(f"Baixando modelo {model_name}...")
-
-            result = subprocess.run(
-                ["ollama", "pull", model_name],
-                capture_output=True,
-                text=True,
-                timeout=1800,  # 30 minutos timeout
-                encoding='utf-8'
-            )
-
-            if result.returncode == 0:
-                logger.info(f"Modelo {model_name} baixado com sucesso")
-                self.get_available_models()  # Atualizar lista
-                return True
-            else:
-                logger.error(f"Erro ao baixar modelo {model_name}: {result.stderr}")
-                return False
-
-        except subprocess.TimeoutExpired:
-            logger.error(f"Timeout ao baixar modelo {model_name}")
-            return False
-        except Exception as e:
-            logger.error(f"Erro ao baixar modelo {model_name}: {e}")
-            return False
-
     def analyze_transcription(self,
                             text: str,
                             model_name: Optional[str] = None,
-                            analysis_type: str = "general") -> Dict[str, Any]:
-        """Analisa transcrição usando Ollama com seleção inteligente de modelo"""
+                            analysis_type: str = "general",
+                            question: str = "",
+                            is_cancelled: Callable[[], bool] = lambda: False,
+                            on_status: Callable[[str], None] = lambda message: None) -> Dict[str, Any]:
+        """
+        Analisa transcrição usando Ollama com seleção inteligente de modelo.
+
+        Textos longos são analisados em partes e consolidados no final.
+
+        Args:
+            question: Pergunta do usuário (apenas para analysis_type="qa")
+            is_cancelled: Interrompe entre uma parte e outra
+            on_status: Recebe mensagens de andamento
+        """
 
         requested_model = model_name
 
         if not self.check_service_status():
             raise OllamaNotAvailableError()
 
-        # Usar modelo mais adequado para o tipo de análise se não especificado
-        if not model_name:
-            model_name = self.get_model_for_analysis(analysis_type)
-            if not model_name:
-                raise OllamaError("Nenhum modelo Ollama disponível. Instale um modelo com 'ollama pull <modelo>'")
+        model_name = self._resolve_model(model_name, analysis_type)
 
-        # Verificar se modelo está disponível
-        if not self.is_model_available(model_name):
-            # Tentar fallback
-            fallback = self.get_best_available_model(analysis_type)
-            if fallback:
-                logger.warning(f"Modelo {model_name} não disponível, usando fallback: {fallback}")
-                model_name = fallback
-            else:
-                raise OllamaModelNotFoundError(model_name)
+        # Texto maior que o contexto seria cortado pelo Ollama sem nenhum aviso
+        parts = self._split_text(text, self._max_text_chars(analysis_type, model_name))
+        if len(parts) > 1:
+            return self._analyze_in_parts(parts, model_name, analysis_type, question, is_cancelled, on_status)
 
         # Gerar prompt baseado no tipo de análise e modelo
-        prompt = self._generate_analysis_prompt(text, analysis_type, model_name)
+        prompt = self._generate_analysis_prompt(text, analysis_type, model_name, question)
 
         # Obter configurações específicas para este tipo de análise
         analysis_config = self.config.analysis_configs.get(analysis_type, {})
@@ -768,7 +741,124 @@ Texto corrigido:
         except Exception as e:
             raise OllamaError(f"Erro na análise: {e}")
 
-    def _generate_analysis_prompt(self, text: str, analysis_type: str, model_name: str = None) -> str:
+    def _resolve_model(self, model_name: Optional[str], analysis_type: str) -> str:
+        """Modelo pedido, ou o melhor disponível para a análise"""
+        # Usar modelo mais adequado para o tipo de análise se não especificado
+        if not model_name:
+            model_name = self.get_model_for_analysis(analysis_type)
+            if not model_name:
+                raise OllamaError("Nenhum modelo Ollama disponível. Instale um modelo com 'ollama pull <modelo>'")
+
+        # Verificar se modelo está disponível
+        if not self.is_model_available(model_name):
+            # Tentar fallback
+            fallback = self.get_best_available_model(analysis_type)
+            if fallback:
+                logger.warning(f"Modelo {model_name} não disponível, usando fallback: {fallback}")
+                model_name = fallback
+            else:
+                raise OllamaModelNotFoundError(model_name)
+
+        return model_name
+
+    def investigate(self, segments: List[dict], model_name: Optional[str] = None,
+                    is_cancelled: Callable[[], bool] = lambda: False,
+                    on_status: Callable[[str], None] = lambda message: None) -> Dict[str, Any]:
+        """Análise investigativa das frases da transcrição (ver core/investigation.py)"""
+        from speech_scribe.core.investigation import AnswerTruncated, investigate
+
+        if not self.check_service_status():
+            raise OllamaNotAvailableError()
+        model_name = self._resolve_model(model_name, "investigation")
+        num_ctx = self._get_safe_num_ctx(model_name)
+
+        def ask(prompt: str, schema: dict) -> Dict[str, Any]:
+            result = self._send_generate_request(
+                model_name, prompt, 0.1, max(1024, num_ctx - len(prompt) // 3), num_ctx,
+                response_format=schema, think=False,  # o raciocínio livre às vezes não termina
+            )
+            try:
+                return json.loads(result.get("response", ""))
+            except ValueError as e:
+                raise AnswerTruncated() from e
+
+        # Metade do contexto para o texto: a resposta pode citar muitas frases
+        report = investigate(segments, ask, int((num_ctx - 900) * 0.5 * 3), is_cancelled, on_status)
+        return {**report, 'model_used': model_name}
+
+    def _max_text_chars(self, analysis_type: str, model_name: str) -> int:
+        """Quanto texto cabe no contexto, com espaço para as instruções e a resposta."""
+        chars_per_token = 3  # conservador para português
+        room = self._get_safe_num_ctx(model_name) - 600
+        # A correção devolve um texto do mesmo tamanho; as demais, algo bem menor
+        room = room / 2.2 if analysis_type == "correction" else room * 0.65
+        return int(room * chars_per_token)
+
+    @staticmethod
+    def _split_text(text: str, max_chars: int) -> List[str]:
+        """Divide em limites de linha ou de frase, nunca no meio de uma palavra."""
+        if len(text) <= max_chars:
+            return [text]
+        parts, current = [], ""
+        for piece in re.findall(r'.+?(?:\n|(?<=[.!?…])\s+|$)', text, re.DOTALL):
+            while len(piece) > max_chars:  # texto sem pontuação
+                cut = piece.rfind(' ', 0, max_chars) + 1 or max_chars
+                parts += [current] if current else []
+                current, piece = piece[:cut], piece[cut:]
+            if current and len(current) + len(piece) > max_chars:
+                parts.append(current)
+                current = ""
+            current += piece
+        return parts + [current] if current.strip() else parts
+
+    def _analyze_in_parts(self, parts: List[str], model_name: str, analysis_type: str, question: str,
+                          is_cancelled: Callable[[], bool], on_status: Callable[[str], None]) -> Dict[str, Any]:
+        """Analisa cada parte e junta os resultados."""
+        results = []
+        for i, part in enumerate(parts, 1):
+            if is_cancelled():
+                raise TranscriptionCancelled()
+            on_status(f"Ollama: {analysis_type}, parte {i} de {len(parts)}...")
+            results.append(self.analyze_transcription(part.strip(), model_name, analysis_type, question))
+
+        final = dict(results[-1], parts=len(parts))
+        texts = [r["result"].strip() for r in results]
+        if analysis_type == "correction":
+            final["result"] = "\n".join(texts)
+            return final
+
+        combined = "\n\n".join(f"### Parte {i} de {len(texts)}\n{t}" for i, t in enumerate(texts, 1))
+        final["result"] = combined
+        if len(combined) > self._max_text_chars(analysis_type, model_name):
+            return final  # consolidar cortaria conteúdo: entrega as partes completas
+
+        if is_cancelled():
+            raise TranscriptionCancelled()
+        on_status(f"Ollama: {analysis_type}, consolidando...")
+        goal = f'Responda à pergunta: "{question}"' if analysis_type == "qa" else (
+            "Junte tudo em um único texto, no mesmo formato, sem repetir informações."
+        )
+        merged = self._send_generate_request(
+            model_name,
+            f"""Os textos abaixo são resultados parciais, em ordem, da análise de uma única transcrição longa.
+{goal}
+Use SOMENTE o que está nos textos parciais. Mantenha as referências de tempo, se houver.
+Responda em português brasileiro, sem mencionar as partes.
+
+{combined}
+
+Resultado consolidado:
+""",
+            0.2,
+            self.config.max_tokens,
+            self._get_safe_num_ctx(model_name),
+        ).get("response", "").strip()
+        if merged:
+            final["result"] = merged
+        return final
+
+    def _generate_analysis_prompt(self, text: str, analysis_type: str, model_name: str = None,
+                                  question: str = "") -> str:
         """Gera prompt otimizado para análise baseado no tipo e modelo"""
 
         # Contexto base otimizado
@@ -900,7 +990,10 @@ Você tem acesso à seguinte transcrição e deve responder perguntas sobre ela 
 - Cite trechos relevantes quando apropriado
 - Seja objetivo e direto nas respostas
 
-Aguardando pergunta do usuário...
+### Pergunta do Usuário:
+{question}
+
+### Sua Resposta:
 """,
 
             "correction": f"""{base_context}
@@ -922,6 +1015,32 @@ Você é um revisor especializado. Corrija a transcrição mantendo o sentido or
 7. NÃO inclua explicações, markdown, títulos ou listas
 
 ### Transcrição Corrigida:
+""",
+
+            "minutes": f"""{base_context}
+
+## TAREFA: Ata com Referências de Tempo
+
+Escreva a ata da conversa abaixo. Cada linha traz o tempo e, quando identificado, o orador.
+
+### Transcrição:
+{text}
+
+### Instruções:
+- Ao final de cada item, indique o tempo de início do trecho em que ele aparece, no formato [HH:MM:SS]
+- Copie os tempos da transcrição. NÃO invente tempos, nomes, decisões ou prazos
+- Se uma seção não tiver conteúdo, escreva "Não houve"
+- NÃO acrescente data, título, participantes ou outras seções
+
+### Ata:
+
+**ASSUNTOS TRATADOS**
+
+**DECISÕES**
+
+**TAREFAS** (o quê, responsável, prazo)
+
+**PONTOS EM ABERTO**
 """,
 
             "reasoning": f"""{reasoning_prefix}{base_context}
@@ -949,63 +1068,12 @@ Analise a transcrição usando raciocínio estruturado.
 
         return prompts.get(analysis_type, prompts["general"])
 
-    def get_model_info(self, model_name: str) -> Dict[str, Any]:
-        """Obtém informações detalhadas sobre um modelo"""
-        if model_name in self.model_descriptions:
-            info = self.model_descriptions[model_name].copy()
-            info["available"] = self.is_model_available(model_name)
-            return info
-
-        return {
-            "name": model_name,
-            "description": "Modelo Ollama",
-            "available": self.is_model_available(model_name)
-        }
-
-    def get_all_models_info(self) -> Dict[str, Dict[str, Any]]:
-        """Retorna informações de todos os modelos disponíveis no Ollama"""
-        self.get_available_models()
-        all_info = {}
-        for model_name in self.available_models:
-            all_info[model_name] = self.get_model_info(model_name)
-        return all_info
-
-    def install_recommended_models(self) -> Dict[str, bool]:
-        """Instala os modelos recomendados (GPT-OSS e DeepSeek R1)"""
-        results = {}
-
-        recommended_models = [
-            OllamaModel.GPT_OSS.value,
-            OllamaModel.DEEPSEEK_R1.value
-        ]
-
-        for model in recommended_models:
-            if not self.is_model_available(model):
-                logger.info(f"Instalando modelo recomendado: {model}")
-                results[model] = self.pull_model(model)
-            else:
-                logger.info(f"Modelo {model} já está disponível")
-                results[model] = True
-
-        return results
-
-    def get_model_recommendation(self, analysis_type: str) -> Tuple[str, str]:
-        """Retorna recomendação de modelo para um tipo de análise"""
-        model = self.analysis_model_preference.get(analysis_type, OllamaModel.GPT_OSS.value)
-
-        if model == OllamaModel.GPT_OSS.value:
-            reason = "GPT-OSS 20B é ideal para análises gerais, resumos e extração de informações"
-        else:
-            reason = "DeepSeek R1 é especializado em raciocínio profundo e análises complexas"
-
-        return model, reason
 
 class OllamaAnalyzer:
     """Analisador avançado usando Ollama com GPT-OSS e DeepSeek R1"""
 
     def __init__(self, config: OllamaConfig = None):
         self.manager = OllamaManager(config)
-        self.conversation_context = []  # Cache de contexto para conversas
 
     def analyze_transcription_complete(self, text: str,
                                      model_name: Optional[str] = None,
@@ -1068,147 +1136,24 @@ class OllamaAnalyzer:
 
         return summary
 
-    def analyze_with_reasoning(self, text: str, question: str = None) -> Dict[str, Any]:
-        """Análise usando DeepSeek R1 para raciocínio profundo"""
-
-        # Forçar uso do DeepSeek R1 para raciocínio
-        model = OllamaModel.DEEPSEEK_R1.value
-
-        if not self.manager.is_model_available(model):
-            # Fallback para GPT-OSS se DeepSeek não disponível
-            model = OllamaModel.GPT_OSS.value
-            logger.warning(f"DeepSeek R1 não disponível, usando {model}")
-
-        analysis_type = "reasoning" if not question else "qa"
-
-        if question:
-            # Combinar texto com pergunta
-            combined_text = f"{text}\n\nPergunta específica: {question}"
-            return self.manager.analyze_transcription(combined_text, model, "qa")
-
-        return self.manager.analyze_transcription(text, model, "reasoning")
-
     def chat_about_transcription(self, text: str, question: str,
-                               model_name: Optional[str] = None) -> str:
+                               model_name: Optional[str] = None,
+                               is_cancelled: Callable[[], bool] = lambda: False,
+                               on_status: Callable[[str], None] = lambda message: None) -> str:
         """Faz perguntas sobre a transcrição usando o modelo mais adequado para Q&A"""
 
         # Usar DeepSeek R1 para perguntas por padrão (melhor raciocínio)
         if not model_name:
             model_name = self.manager.get_model_for_analysis("qa")
 
-        prompt = f"""## Contexto da Transcrição:
-{text}
-
-## Pergunta do Usuário:
-{question}
-
-## Sua Resposta (baseada APENAS no contexto acima):
-"""
-
         try:
             result = self.manager.analyze_transcription(
-                prompt, model_name, "qa"
+                text, model_name, "qa", question, is_cancelled, on_status
             )
-
-            # Armazenar contexto para conversas futuras
-            self.conversation_context.append({
-                "question": question,
-                "answer": result.get("result", ""),
-                "model": result.get("model_used", "")
-            })
-
-            # Manter apenas últimas 10 interações
-            if len(self.conversation_context) > 10:
-                self.conversation_context = self.conversation_context[-10:]
 
             return result.get("result", "Não foi possível gerar resposta")
 
+        except TranscriptionCancelled:
+            raise
         except Exception as e:
             return f"Erro ao processar pergunta: {e}"
-
-    def get_quick_summary(self, text: str) -> str:
-        """Gera um resumo rápido usando GPT-OSS"""
-        try:
-            result = self.manager.analyze_transcription(
-                text, OllamaModel.GPT_OSS.value, "summary"
-            )
-            return result.get("result", "Resumo não disponível")
-        except Exception as e:
-            return f"Erro ao gerar resumo: {e}"
-
-    def clear_conversation_context(self):
-        """Limpa o contexto de conversação"""
-        self.conversation_context = []
-        logger.info("Contexto de conversação limpo")
-
-def main():
-    """Função de teste do módulo - Configurado para GPT-OSS e DeepSeek R1"""
-    print("🤖 Testando integração com Ollama (GPT-OSS 20B + DeepSeek R1)...")
-    print("=" * 60)
-
-    manager = OllamaManager()
-
-    # Verificar status do serviço
-    if manager.check_service_status():
-        print("✅ Serviço Ollama está rodando")
-
-        # Listar modelos disponíveis
-        models = manager.get_available_models()
-        print(f"\n📋 Modelos instalados: {len(models)}")
-        for m in models:
-            print(f"   - {m}")
-
-        # Mostrar informações dos modelos configurados
-        print("\n📊 Modelos configurados para análise:")
-        print("-" * 40)
-        for model_name, info in manager.get_all_models_info().items():
-            status = "✅ Disponível" if info["available"] else "❌ Não instalado"
-            print(f"\n🔹 {info['name']}")
-            print(f"   Status: {status}")
-            print(f"   Descrição: {info['description']}")
-            print(f"   Pontos fortes: {', '.join(info['strengths'])}")
-            print(f"   Ideal para: {', '.join(info.get('best_for_analysis', []))}")
-
-        # Mostrar recomendações por tipo de análise
-        print("\n🎯 Recomendações de modelo por tipo de análise:")
-        print("-" * 40)
-        for analysis_type in ["general", "summary", "keywords", "sentiment", "qa", "reasoning"]:
-            model, reason = manager.get_model_recommendation(analysis_type)
-            available = "✅" if manager.is_model_available(model) else "❌"
-            print(f"   {analysis_type}: {model.split(':')[0]} {available}")
-
-        # Testar análise se houver modelos
-        best_model = manager.get_best_available_model()
-        if best_model:
-            print(f"\n🧪 Testando análise com: {best_model}")
-            print("-" * 40)
-
-            # Teste de análise
-            test_text = """Esta é uma reunião muito produtiva. Discutimos os próximos passos do projeto 
-            e definimos que a equipe de desenvolvimento vai entregar a primeira versão na próxima semana.
-            O cliente demonstrou satisfação com o progresso até agora."""
-
-            try:
-                result = manager.analyze_transcription(test_text, best_model, "general")
-                print("✅ Teste de análise concluído com sucesso")
-                print(f"⏱️  Duração: {result.get('total_duration', 0)/1e9:.2f}s")
-                print("📝 Preview do resultado:")
-                preview = result['result'][:300] + "..." if len(result['result']) > 300 else result['result']
-                print(f"   {preview}")
-            except Exception as e:
-                print(f"❌ Erro no teste de análise: {e}")
-        else:
-            print("\n❌ Nenhum modelo disponível para teste")
-            print("\n💡 Instale os modelos recomendados:")
-            print("   ollama pull gpt-oss:20b")
-            print("   ollama pull deepseek-r1:14b-qwen-distill-q8_0")
-    else:
-        print("❌ Serviço Ollama não está rodando")
-        print("\n💡 Para iniciar o Ollama:")
-        print("   1. Execute: ollama serve")
-        print("   2. Instale os modelos:")
-        print("      ollama pull gpt-oss:20b")
-        print("      ollama pull deepseek-r1:14b-qwen-distill-q8_0")
-
-if __name__ == "__main__":
-    main()

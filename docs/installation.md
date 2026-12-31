@@ -53,11 +53,9 @@ pip install torch torchvision torchaudio --index-url https://download.pytorch.or
 pip install -r requirements.txt
 ```
 
-O `requirements.txt` inclui as dependências diretas do projeto para GUI, transcrição, diarização, tradução, exportação DOCX, configuração YAML, streaming por microfone e testes.
+O `requirements.txt` inclui as dependências diretas do projeto para GUI, transcrição, diarização, tradução, exportação DOCX, streaming por microfone e testes.
 
 Se o `pyaudio` falhar na instalação, use uma wheel compatível com sua plataforma ou resolva antes as dependências nativas do PortAudio.
-
-Se quiser sobrescrever defaults da aplicação via `.env`, use as chaves `SPEECH_SCRIBE_DEVICE`, `SPEECH_SCRIBE_MODEL`, `SPEECH_SCRIBE_LANGUAGE` e `SPEECH_SCRIBE_VERSION_URL` do arquivo `.env.example`.
 
 ## Conectividade e Requisições Externas
 
@@ -77,9 +75,8 @@ Para usar diarização (separação de oradores):
 
 1. Criar conta no [HuggingFace](https://huggingface.co)
 2. Aceitar os termos em:
-   - https://huggingface.co/pyannote/speaker-diarization
-   - https://huggingface.co/pyannote/segmentation
-3. Criar token de acesso em Settings → Access Tokens
+   - https://huggingface.co/pyannote/speaker-diarization-community-1
+3. Criar token de acesso do tipo **Read** em Settings → Access Tokens. Em um token *fine-grained*, marque "Read access to contents of all public gated repos you can access"
 4. Criar arquivo `.env` a partir do template:
 
 ```bash

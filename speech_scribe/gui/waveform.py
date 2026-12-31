@@ -11,6 +11,8 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import QWidget
 
+from speech_scribe.core.audio_io import load_audio
+from speech_scribe.gui.threads import ThreadKeeper
 from speech_scribe.utils.logger import logger
 
 
@@ -25,13 +27,8 @@ class _WaveformLoader(QThread):
 
     def run(self):
         try:
-            import warnings
-
-            import librosa
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", message="PySoundFile failed")
-                warnings.filterwarnings("ignore", message="librosa.core.audio.__audioread_load")
-                y, sr = librosa.load(self.file_path, sr=8000, mono=True)
+            sr = 8000
+            y = load_audio(self.file_path, sr)
             duration = len(y) / sr
 
             target_points = min(2000, len(y))
@@ -46,8 +43,6 @@ class _WaveformLoader(QThread):
                 samples = samples / max_val
 
             self.loaded.emit(samples, duration)
-        except ImportError:
-            self.error.emit("librosa não disponível")
         except Exception as e:
             self.error.emit(str(e))
 
@@ -67,6 +62,7 @@ class WaveformWidget(QWidget):
         self._position = 0.0  # Posição atual em segundos
         self._is_loaded = False
         self._loader = None
+        self.threads = ThreadKeeper()
 
         # Cores
         self._wave_color = QColor("#0078d4")
@@ -85,10 +81,12 @@ class WaveformWidget(QWidget):
         self._loader = _WaveformLoader(file_path)
         self._loader.loaded.connect(self._on_loaded)
         self._loader.error.connect(self._on_load_error)
-        self._loader.start()
+        self.threads.start(self._loader)
 
     def _on_loaded(self, samples, duration):
         """Callback quando waveform foi carregado"""
+        if self.sender() is not self._loader:
+            return  # outro arquivo foi aberto enquanto este carregava
         self._samples = samples
         self._duration = duration
         self._is_loaded = True
@@ -99,18 +97,12 @@ class WaveformWidget(QWidget):
     def _on_load_error(self, error_msg: str):
         """Callback quando carregamento falha"""
         logger.warning(f"Waveform: {error_msg}")
-        self._is_loaded = False
+        if self.sender() is self._loader:
+            self._is_loaded = False
 
     def set_position(self, seconds: float):
         """Atualiza a posição atual de reprodução"""
         self._position = seconds
-        self.update()
-
-    def set_colors(self, wave: str, played: str, bg: str):
-        """Permite alterar as cores (para temas)"""
-        self._wave_color = QColor(wave)
-        self._wave_played_color = QColor(played)
-        self._bg_color = QColor(bg)
         self.update()
 
     def paintEvent(self, event):
@@ -183,6 +175,7 @@ class WaveformWidget(QWidget):
 
     def clear(self):
         """Limpa a waveform"""
+        self._loader = None
         self._samples = None
         self._duration = 0.0
         self._position = 0.0

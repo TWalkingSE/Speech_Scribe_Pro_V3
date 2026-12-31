@@ -108,12 +108,6 @@ class TestQualityPresets:
         assert preset.name == "⚡ Rápido"
         assert preset.model == "tiny"
 
-    def test_list_presets(self, manager):
-        """Testa listar presets"""
-        presets = manager.list_presets()
-
-        assert len(presets) >= 5
-
     def test_get_by_name(self, manager):
         """Testa obter por nome"""
         preset = manager.get_by_name("⚡ Rápido")
@@ -133,14 +127,20 @@ class TestQualityPresets:
         # Máxima qualidade deve usar model maior
         assert maxima.model == "large-v3"
 
-    def test_set_current(self, manager):
-        """Testa definir preset atual"""
-        from speech_scribe.core.presets import PresetType
+    def test_investigation_presets(self, manager):
+        """Cada um muda algo além do nome"""
+        from speech_scribe.core.config import LANGUAGES, WHISPER_MODELS
+        from speech_scribe.core.presets import PRESETS, PresetType
 
-        manager.set_current(PresetType.PODCAST)
-        current = manager.get_current()
+        interrogatorio = manager.get_preset(PresetType.INTERROGATORIO)
+        escuta = manager.get_preset(PresetType.ESCUTA)
+        whatsapp = manager.get_preset(PresetType.WHATSAPP)
 
-        assert current.preset_type == PresetType.PODCAST
+        assert (interrogatorio.diarize, escuta.diarize, whatsapp.diarize) == (True, True, False)
+        assert escuta.vad_threshold < interrogatorio.vad_threshold
+        for preset in PRESETS.values():
+            assert preset.model in WHISPER_MODELS and preset.language in LANGUAGES
+            assert preset.description
 
     def test_preset_names(self, manager):
         """Testa nomes para UI"""

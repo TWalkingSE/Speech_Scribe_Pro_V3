@@ -99,8 +99,9 @@ class ThemeManager:
             }}
             
             /* Labels */
-            QLabel {{
+            QLabel, QCheckBox {{
                 color: {theme['text']};
+                background-color: transparent;
             }}
             
             /* Botões */
@@ -376,6 +377,24 @@ class ThemeManager:
                 color: {theme['text']};
             }}
             
+            /* Tabela da transcrição */
+            QTableView {{
+                background-color: {theme['input_bg']};
+                gridline-color: {theme['border']};
+                border: 1px solid {theme['border']};
+            }}
+            
+            QTableView::indicator {{
+                width: 14px;
+                height: 14px;
+                border: 1px solid {theme['text']};
+                border-radius: 3px;
+            }}
+            
+            QTableView::indicator:checked {{
+                background-color: {theme['primary']};
+            }}
+            
             /* Splitter */
             QSplitter::handle {{
                 background-color: {theme['border']};
@@ -385,19 +404,6 @@ class ThemeManager:
                 background-color: {theme['primary']};
             }}
         """
-
-    def get_available_themes(self) -> list:
-        """Retorna lista de temas disponíveis"""
-        return list(self.themes.keys())
-
-    def toggle_theme(self) -> str:
-        """Alterna entre light e dark"""
-        if self.current_theme_name == 'light':
-            self.set_theme('dark')
-        else:
-            self.set_theme('light')
-        return self.current_theme_name
-
 
 # Instância global
 _theme_manager = None

@@ -124,6 +124,7 @@ class ModernHardwareDetector:
             'batch_size': 1,
             'num_workers': 2,
             'device': 'cpu',
+            'device_index': 0,
             'compute_type': 'int8',
             'gpu_memory_fraction': 0.8,
             'recommended_model': 'small',
@@ -137,6 +138,7 @@ class ModernHardwareDetector:
             gpu = self.info['primary_gpu']
             opts['device'] = 'cuda'
             opts['compute_type'] = 'float16'
+            opts['device_index'] = gpu['id']
             opts['num_workers'] = 1  # GPU funciona melhor com 1 worker
             opts['best_of'] = 5  # Mais tentativas para melhor qualidade
 

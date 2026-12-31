@@ -10,13 +10,11 @@ class SmartDependencyManager:
         self.required_deps = {
             'faster_whisper': 'faster-whisper',
             'torch': 'torch',
-            'librosa': 'librosa',
             'requests': 'requests',
             'numpy': 'numpy',
             'PyQt6': 'PyQt6',
             'psutil': 'psutil',
             'dotenv': 'python-dotenv',
-            'yaml': 'PyYAML',
             'deep_translator': 'deep-translator',
             'docx': 'python-docx',
             'pyannote.audio': 'pyannote.audio'
@@ -43,38 +41,3 @@ class SmartDependencyManager:
             if not self.check_dependency(dep):
                 missing.append(self.required_deps[dep])
         return missing
-
-    def generate_requirements(self) -> str:
-        """Gera arquivo requirements.txt otimizado"""
-        reqs = [
-            "# Speech Scribe Pro V3 - Dependencias",
-            "# Instale com: pip install -r requirements.txt",
-            "#",
-            "# Se voce precisar de uma build especifica do PyTorch (CUDA/ROCm),",
-            "# instale-a antes deste arquivo. Exemplo:",
-            "# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128",
-            "",
-            "# Dependencias principais",
-            "torch",
-            "faster-whisper",
-            "librosa",
-            "numpy",
-            "PyQt6",
-            "requests",
-            "psutil",
-            "python-dotenv",
-            "PyYAML",
-            "",
-            "# Recursos integrados",
-            "deep-translator",
-            "python-docx",
-            "pyannote.audio",
-            "",
-            "# Testes e smoke tests",
-            "pytest",
-            "pytest-qt",
-            "",
-            "# Streaming e microfone",
-            "pyaudio"
-        ]
-        return "\n".join(reqs)

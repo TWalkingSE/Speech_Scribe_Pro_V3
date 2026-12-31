@@ -1,5 +1,5 @@
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QWidget
 
 from speech_scribe.core.config import AppConfig
 
@@ -17,17 +17,17 @@ class DropLabel(QLabel):
             QLabel {
                 border: 2px dashed #555555;
                 border-radius: 8px;
-                padding: 20px;
-                background-color: #3b3b3b;
-                color: #aaaaaa;
+                padding: 8px;
+                background-color: transparent;
+                color: #888888;
             }
         """
         self.hover_style = """
             QLabel {
                 border: 2px dashed #0078d4;
                 border-radius: 8px;
-                padding: 20px;
-                background-color: #4a4a4a;
+                padding: 8px;
+                background-color: transparent;
                 color: #0078d4;
             }
         """
@@ -179,11 +179,8 @@ class ModernUIBuilder:
     def create_progress_panel(self, parent) -> QWidget:
         """Cria painel de progresso moderno"""
         widget = QWidget()
-        layout = QVBoxLayout(widget)
-
-        # Título
-        title = QLabel("Status da Transcrição")
-        title.setStyleSheet("font-size: 14px; font-weight: bold; color: #ffffff;")
+        layout = QHBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         # Barra de progresso
         progress = QProgressBar()
@@ -193,15 +190,14 @@ class ModernUIBuilder:
 
         # Status detalhado
         status_label = QLabel("Pronto para transcrever")
-        status_label.setStyleSheet("color: #aaaaaa;")
+        status_label.setStyleSheet("color: #888888;")
+        status_label.setWordWrap(True)
 
-        # Informações do sistema
-        info_label = QLabel()
-        info_label.setStyleSheet("color: #888888; font-size: 11px;")
+        # Armazenar referências para acesso posterior
+        widget.progress_bar = progress
+        widget.status_label = status_label
 
-        layout.addWidget(title)
-        layout.addWidget(progress)
-        layout.addWidget(status_label)
-        layout.addWidget(info_label)
+        layout.addWidget(progress, 2)
+        layout.addWidget(status_label, 3)
 
         return widget

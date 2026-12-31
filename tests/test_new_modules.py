@@ -72,10 +72,9 @@ class TestI18n:
     def test_available_languages(self):
         from speech_scribe.core.i18n import I18n
         i18n = I18n()
-        langs = i18n.get_available_languages()
-        assert "pt" in langs
-        assert "en" in langs
-        assert "es" in langs
+        for lang in ("pt", "en", "es"):
+            i18n.set_language(lang)
+            assert i18n.lang == lang
 
     def test_all_keys_present_in_all_languages(self):
         from speech_scribe.core.i18n import TRANSLATIONS
@@ -104,14 +103,6 @@ class TestThemes:
         tm.set_theme("dark")
         assert tm.current_theme_name == "dark"
 
-    def test_toggle_theme(self):
-        from speech_scribe.gui.themes import ThemeManager
-        tm = ThemeManager()
-        result = tm.toggle_theme()
-        assert result == "dark"
-        result = tm.toggle_theme()
-        assert result == "light"
-
     def test_get_stylesheet_returns_string(self):
         from speech_scribe.gui.themes import ThemeManager
         tm = ThemeManager()
@@ -131,9 +122,7 @@ class TestThemes:
     def test_available_themes(self):
         from speech_scribe.gui.themes import ThemeManager
         tm = ThemeManager()
-        themes = tm.get_available_themes()
-        assert "light" in themes
-        assert "dark" in themes
+        assert set(tm.themes) == {"light", "dark"}
 
     def test_invalid_theme_returns_light(self):
         from speech_scribe.gui.themes import ThemeManager
@@ -226,8 +215,8 @@ class TestBatchExportFormats:
         ]
 
     def test_build_srt(self, segments):
-        from speech_scribe.gui.batch_processor import BatchProcessorWidget
-        srt = BatchProcessorWidget._build_srt(segments)
+        from speech_scribe.utils.subtitle_formats import format_srt
+        srt = format_srt(segments)
         assert "1\n" in srt
         assert "2\n" in srt
         assert "3\n" in srt
@@ -236,33 +225,33 @@ class TestBatchExportFormats:
         assert "00:00:00,000 --> 00:00:02,500" in srt
 
     def test_build_vtt(self, segments):
-        from speech_scribe.gui.batch_processor import BatchProcessorWidget
-        vtt = BatchProcessorWidget._build_vtt(segments)
+        from speech_scribe.utils.subtitle_formats import format_vtt
+        vtt = format_vtt(segments)
         assert vtt.startswith("WEBVTT")
         assert "-->" in vtt
         assert "Segunda frase." in vtt
         assert "00:00:02.500 --> 00:00:05.000" in vtt
 
     def test_srt_time_format(self):
-        from speech_scribe.gui.batch_processor import BatchProcessorWidget
-        assert BatchProcessorWidget._fmt_srt_time(0.0) == "00:00:00,000"
-        assert BatchProcessorWidget._fmt_srt_time(61.5) == "00:01:01,500"
-        assert BatchProcessorWidget._fmt_srt_time(3661.123) == "01:01:01,123"
+        from speech_scribe.utils.subtitle_formats import format_timestamp_srt
+        assert format_timestamp_srt(0.0) == "00:00:00,000"
+        assert format_timestamp_srt(61.5) == "00:01:01,500"
+        assert format_timestamp_srt(3661.123) == "01:01:01,123"
 
     def test_vtt_time_format(self):
-        from speech_scribe.gui.batch_processor import BatchProcessorWidget
-        assert BatchProcessorWidget._fmt_vtt_time(0.0) == "00:00:00.000"
-        assert BatchProcessorWidget._fmt_vtt_time(61.5) == "00:01:01.500"
-        assert BatchProcessorWidget._fmt_vtt_time(3661.123) == "01:01:01.123"
+        from speech_scribe.utils.subtitle_formats import format_timestamp_vtt
+        assert format_timestamp_vtt(0.0) == "00:00:00.000"
+        assert format_timestamp_vtt(61.5) == "00:01:01.500"
+        assert format_timestamp_vtt(3661.123) == "01:01:01.123"
 
     def test_empty_segments_srt(self):
-        from speech_scribe.gui.batch_processor import BatchProcessorWidget
-        srt = BatchProcessorWidget._build_srt([])
+        from speech_scribe.utils.subtitle_formats import format_srt
+        srt = format_srt([])
         assert srt == ""
 
     def test_empty_segments_vtt(self):
-        from speech_scribe.gui.batch_processor import BatchProcessorWidget
-        vtt = BatchProcessorWidget._build_vtt([])
+        from speech_scribe.utils.subtitle_formats import format_vtt
+        vtt = format_vtt([])
         assert vtt.startswith("WEBVTT")
 
 

@@ -6,8 +6,11 @@
 Fixtures e configurações compartilhadas
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,39 @@ import pytest
 # Adicionar diretório raiz ao path
 ROOT_DIR = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT_DIR))
+
+# ================================
+# Isolamento dos dados do usuário
+# ================================
+# Feito na importação, antes de qualquer módulo do app: histórico, logs e
+# configurações dos testes ficam em uma pasta temporária, nunca na pasta real.
+_REAL_HOME = Path.home()
+os.environ.setdefault("HF_HOME", str(_REAL_HOME / ".cache" / "huggingface"))
+_TEST_HOME = Path(tempfile.mkdtemp(prefix="speech_scribe_tests_"))
+os.environ["USERPROFILE"] = str(_TEST_HOME)
+os.environ["HOME"] = str(_TEST_HOME)
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_user_settings(monkeypatch, tmp_path):
+    """Troca o registro do Windows por um arquivo .ini descartável."""
+    try:
+        from PyQt6.QtCore import QSettings
+
+        from speech_scribe.core import settings as settings_module
+    except ImportError:
+        yield
+        return
+
+    ini_path = str(tmp_path / "settings.ini")
+    monkeypatch.setattr(
+        settings_module, "QSettings",
+        lambda *_args: QSettings(ini_path, QSettings.Format.IniFormat),
+    )
+    monkeypatch.setattr(settings_module, "_user_settings", None)
+    yield
 
 # ================================
 # Fixtures Globais

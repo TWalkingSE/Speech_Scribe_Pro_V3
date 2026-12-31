@@ -6,8 +6,9 @@
 Tradução integrada usando deep-translator
 """
 
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
+from speech_scribe.core.timed_text import plain_text
 from speech_scribe.utils.logger import logger
 
 # Idiomas suportados com nomes legíveis
@@ -42,6 +43,9 @@ SUPPORTED_LANGUAGES = {
     'ro': 'Română',
     'hu': 'Magyar',
 }
+
+# Códigos do Whisper e da interface que o Google Tradutor espera de outra forma
+_GOOGLE_CODES = {'zh': 'zh-CN', 'he': 'iw', 'jw': 'jv', 'nn': 'no'}
 
 
 class TranscriptionTranslator:
@@ -93,7 +97,10 @@ class TranscriptionTranslator:
             return text
 
         try:
-            translator = self.translator(source=source_lang, target=target_lang)
+            translator = self.translator(
+                source=_GOOGLE_CODES.get(source_lang, source_lang),
+                target=_GOOGLE_CODES.get(target_lang, target_lang),
+            )
 
             # Dividir texto longo em chunks (limite de ~5000 chars por request)
             max_chunk_size = 4500
@@ -119,77 +126,95 @@ class TranscriptionTranslator:
             return None
 
     def translate_segments(self, segments: List[Dict], source_lang: str = 'auto',
-                          target_lang: str = 'en') -> List[Dict]:
+                           target_lang: str = 'en',
+                           on_progress: Callable[[int, int], None] = lambda done, total: None) -> List[Dict]:
         """
-        Traduz segmentos mantendo timestamps
-        
-        Args:
-            segments: Lista de segmentos com 'text', 'start', 'end'
-            source_lang: Idioma de origem
-            target_lang: Idioma de destino
-            
-        Returns:
-            Segmentos com texto traduzido
+        Traduz segmentos mantendo tempos e oradores.
+
+        O texto transcrito fica em 'source_text'. Os tempos por palavra são retirados,
+        porque não valem para o texto traduzido.
+
+        Raises:
+            Exception: se o serviço falhar. Nunca devolve uma mistura de idiomas.
         """
         if not self.available or not segments:
             return segments
 
-        translated_segments = []
+        translator = self.translator(
+            source=_GOOGLE_CODES.get(source_lang, source_lang),
+            target=_GOOGLE_CODES.get(target_lang, target_lang),
+        )
+        texts = [' '.join(seg.get('text', '').split()) for seg in segments]
+        translated: List[str] = []
+        for batch in self._batches(texts):
+            translated += self._translate_batch(translator, batch)
+            on_progress(len(translated), len(texts))
 
-        try:
-            translator = self.translator(source=source_lang, target=target_lang)
+        result = []
+        for seg, source, text in zip(segments, texts, translated):
+            new_seg = {k: v for k, v in seg.items() if k not in ('words', 'original_text', 'flags', 'reviewed')}
+            result.append({**new_seg, 'text': text, 'source_text': source})
+        logger.info(f"Traduzidos {len(result)} segmentos: {source_lang} -> {target_lang}")
+        return result
 
-            for seg in segments:
-                new_seg = seg.copy()
+    @staticmethod
+    def _batches(texts: List[str], max_chars: int = 4500) -> List[List[str]]:
+        """Agrupa frases para fazer uma requisição por bloco, não uma por frase"""
+        batches: List[List[str]] = []
+        size = 0
+        for text in texts:
+            if not batches or size + len(text) + 1 > max_chars:
+                batches.append([])
+                size = 0
+            batches[-1].append(text)
+            size += len(text) + 1
+        return batches
 
-                if 'text' in seg and seg['text'].strip():
-                    try:
-                        new_seg['text'] = translator.translate(seg['text'])
-                        new_seg['original_text'] = seg['text']
-                    except Exception as e:
-                        logger.warning(f"Erro ao traduzir segmento: {e}")
+    @staticmethod
+    def _translate_batch(translator, batch: List[str]) -> List[str]:
+        """Uma frase por linha, em um só pedido. Se as linhas não baterem, traduz uma a uma."""
+        def request(text: str) -> str:
+            try:
+                return translator.translate(text) or ''
+            except Exception as e:
+                if type(e).__name__ == 'TooManyRequests':
+                    raise RuntimeError(
+                        "o Google Tradutor recusou o pedido por excesso de acessos a partir "
+                        "desta rede. Tente mais tarde ou por outra conexão."
+                    ) from e
+                raise
 
-                translated_segments.append(new_seg)
+        filled = [text for text in batch if text]
+        lines = [line.strip() for line in request('\n'.join(filled)).split('\n')] if filled else []
+        if len(lines) != len(filled) or not all(lines):
+            lines = [request(text).strip() for text in filled]
+        translated = iter(lines)
+        return [next(translated) if text else '' for text in batch]
 
-            logger.info(f"Traduzidos {len(translated_segments)} segmentos")
-            return translated_segments
-
-        except Exception as e:
-            logger.error(f"Erro ao traduzir segmentos: {e}")
-            return segments
-
-    def translate_result(self, result: Dict, target_lang: str = 'en') -> Dict:
+    def translate_result(self, result: Dict, target_lang: str = 'en',
+                         on_progress: Callable[[int, int], None] = lambda done, total: None) -> Dict:
         """
-        Traduz resultado completo de transcrição
-        
-        Args:
-            result: Resultado da transcrição
-            target_lang: Idioma de destino
-            
-        Returns:
-            Resultado com textos traduzidos
+        Traduz o resultado completo, frase por frase, preservando os tempos.
+
+        Raises:
+            RuntimeError: se a tradução falhar
         """
         if not self.available or not result:
             return result
 
-        translated_result = result.copy()
-        source_lang = result.get('language', 'auto')
-
-        # Traduzir texto principal
-        if 'text' in result:
-            translated_text = self.translate_text(result['text'], source_lang, target_lang)
-            if translated_text:
-                translated_result['original_text'] = result['text']
-                translated_result['text'] = translated_text
-                translated_result['translated_to'] = target_lang
-
-        # Traduzir segmentos
-        if 'segments' in result:
-            translated_result['segments'] = self.translate_segments(
-                result['segments'], source_lang, target_lang
+        source_lang = result.get('translated_to') or result.get('language') or 'auto'
+        translated = {**result, 'translated_to': target_lang}
+        if result.get('segments'):
+            translated['segments'] = self.translate_segments(
+                result['segments'], source_lang, target_lang, on_progress
             )
-
-        return translated_result
+            translated['text'] = plain_text(translated['segments'])
+        else:
+            text = self.translate_text(result.get('text', ''), source_lang, target_lang)
+            if text is None:
+                raise RuntimeError("o serviço de tradução não respondeu")
+            translated['text'] = text
+        return translated
 
     def _split_text(self, text: str, max_size: int) -> List[str]:
         """Divide texto em chunks respeitando limites"""
@@ -223,19 +248,3 @@ class TranscriptionTranslator:
             chunks.append(current_chunk.strip())
 
         return chunks
-
-    def get_supported_languages(self) -> Dict[str, str]:
-        """Retorna dicionário de idiomas suportados"""
-        return SUPPORTED_LANGUAGES.copy()
-
-    def detect_language(self, text: str) -> Optional[str]:
-        """Detecta idioma do texto"""
-        if not self.available:
-            return None
-
-        try:
-            from deep_translator import single_detection
-            detected = single_detection(text[:500], api_key=None)
-            return detected
-        except Exception:
-            return None

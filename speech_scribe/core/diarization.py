@@ -1,18 +1,34 @@
+import importlib.util
 import os
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
+from speech_scribe.core.audio_io import SAMPLE_RATE, load_audio
+from speech_scribe.core.exceptions import (
+    DiarizationNotAvailableError,
+    DiarizationProcessError,
+    TranscriptionCancelled,
+)
 from speech_scribe.utils.logger import logger
+
+# O primeiro é o modelo atual do pyannote 4; o segundo atende quem só aceitou os termos antigos.
+PIPELINES = (
+    "pyannote/speaker-diarization-community-1",
+    "pyannote/speaker-diarization-3.1",
+)
+
+# Distância máxima para atribuir a palavra ao turno vizinho quando não há sobreposição.
+_NEAREST_TURN_SECONDS = 0.5
 
 
 class SpeakerDiarization:
-    """Sistema avançado de diarização (separação de vozes) usando pyannote.audio"""
+    """Diarização (separação de vozes) usando pyannote.audio 4"""
 
     def __init__(self):
         self.pipeline = None
         self.hf_token = os.environ.get("HUGGINGFACE_TOKEN")
         self.torch_available = False
+        self.unavailable_reason = ""
 
-        # Verificar se torch está disponível
         try:
             import torch
             self.torch_available = True
@@ -22,257 +38,253 @@ class SpeakerDiarization:
             logger.warning("PyTorch não disponível ou com erro de DLL - diarização usará CPU")
 
         self.available = self._check_availability()
-
         logger.info(f"Diarização inicializada: disponível={self.available}, device={self.device}")
 
     def _check_availability(self) -> bool:
-        """Verifica se a diarização está disponível"""
+        """Verifica pacote e token sem importar o pyannote, que é lento para carregar"""
         try:
-            # Verificar se pyannote.audio está instalado
-            import pyannote.audio
+            installed = importlib.util.find_spec("pyannote.audio") is not None
+        except (ImportError, ValueError):
+            installed = False
 
-            # Verificar token do Hugging Face
-            if not self.hf_token:
-                logger.warning("Token HUGGINGFACE_TOKEN não encontrado no .env")
-                return False
-
+        if not installed:
+            self.unavailable_reason = "pyannote.audio não instalado"
+        elif not self.torch_available:
+            self.unavailable_reason = "PyTorch não disponível"
+        elif not self.hf_token:
+            self.unavailable_reason = "HUGGINGFACE_TOKEN ausente no .env"
+        else:
             return True
 
-        except ImportError:
-            logger.warning("pyannote.audio não encontrado. Instale com: pip install pyannote.audio")
-            return False
-        except Exception as e:
-            logger.warning(f"Erro ao verificar diarização: {e}")
-            return False
+        logger.warning(f"Diarização indisponível: {self.unavailable_reason}")
+        return False
 
     def _load_pipeline(self):
-        """Carrega pipeline de diarização"""
+        """Carrega o pipeline. Levanta DiarizationNotAvailableError com o motivo."""
         if self.pipeline is not None:
             return self.pipeline
 
-        try:
-            from pyannote.audio import Pipeline
+        import torch
+        from pyannote.audio import Pipeline
 
-            logger.info("Carregando modelo de diarização...")
-            self.pipeline = Pipeline.from_pretrained(
-                "pyannote/speaker-diarization-3.1",
-                use_auth_token=self.hf_token
-            )
+        errors = []
+        for name in PIPELINES:
+            try:
+                logger.info(f"Carregando modelo de diarização {name}...")
+                pipeline = Pipeline.from_pretrained(name, token=self.hf_token)
+            except Exception as e:
+                errors.append(e)
+                logger.warning(f"{name}: {e}")
+                continue
+            if pipeline is None:
+                errors.append(PermissionError(name))
+                continue
 
-            # Configurar dispositivo
-            if self.device == "cuda" and self.torch_available:
+            if self.device == "cuda":
                 try:
-                    import torch
-                    self.pipeline = self.pipeline.to(torch.device("cuda"))
-                except Exception:
-                    logger.warning("Falha ao mover pipeline para GPU")
+                    pipeline.to(torch.device("cuda"))
+                except Exception as e:
+                    logger.warning(f"Diarização ficará na CPU: {e}")
+                    self.device = "cpu"
+            self.pipeline = pipeline
+            return pipeline
 
-            logger.info(f"Pipeline de diarização carregado no {self.device}")
-            return self.pipeline
+        raise DiarizationNotAvailableError(self._token_problem() or self._explain(errors))
 
-        except Exception as e:
-            logger.error(f"Erro ao carregar pipeline de diarização: {e}")
-            return None
-
-    def process_diarization(self, audio_path: str) -> List[Dict[str, Any]]:
+    def _token_problem(self) -> str:
         """
-        Processa diarização de um arquivo de áudio
-        
+        Pergunta ao Hugging Face se o token vale e se pode ler modelos com termos de uso.
+
+        Nos dois casos o pyannote mostra a mesma mensagem de quem não aceitou os termos, e
+        aceitar os termos de novo não resolveria.
+        """
+        try:
+            from huggingface_hub import HfApi
+            info = HfApi().whoami(token=self.hf_token)
+        except Exception as e:
+            if getattr(getattr(e, 'response', None), 'status_code', None) == 401:
+                return (
+                    "o token do Hugging Face venceu ou é inválido. Crie outro em "
+                    "https://huggingface.co/settings/tokens, troque o HUGGINGFACE_TOKEN no "
+                    "arquivo .env e abra o programa de novo"
+                )
+            return ""
+
+        token = ((info or {}).get('auth') or {}).get('accessToken') or {}
+        if token.get('role') == 'fineGrained' and not (token.get('fineGrained') or {}).get('canReadGatedRepos'):
+            return (
+                "o token do Hugging Face não tem permissão para ler modelos com termos de uso. Em "
+                "https://huggingface.co/settings/tokens, edite o token e marque \"Read access to contents of "
+                "all public gated repos you can access\", ou crie um token do tipo Read. Aceite também os "
+                f"termos em https://huggingface.co/{PIPELINES[0]}"
+            )
+        return ""
+
+    @staticmethod
+    def _explain(errors: List[Exception]) -> str:
+        """Transforma o erro do Hugging Face em uma instrução que o usuário pode seguir"""
+        text = " ".join(f"{type(e).__name__} {e}" for e in errors).lower()
+        if any(term in text for term in ("gated", "403", "401", "permission", "restricted", "awaiting")):
+            return (
+                "o Hugging Face recusou o acesso ao modelo. Entre com a conta do seu token, "
+                f"aceite os termos em https://huggingface.co/{PIPELINES[0]} e tente de novo"
+            )
+        return str(errors[-1]) if errors else "motivo desconhecido"
+
+    def process_diarization(
+        self,
+        audio_path: str,
+        audio=None,
+        num_speakers: Optional[int] = None,
+        is_cancelled: Callable[[], bool] = lambda: False,
+    ) -> List[Dict[str, Any]]:
+        """
+        Retorna os turnos de fala: [{'start', 'end', 'speaker', 'duration'}].
+
         Args:
-            audio_path: Caminho para o arquivo de áudio
-            
-        Returns:
-            Lista de segmentos com informações dos oradores
+            audio: Amostras mono a 16 kHz já decodificadas (opcional)
+            num_speakers: Número de pessoas, se conhecido
+
+        Raises:
+            DiarizationNotAvailableError, DiarizationProcessError, TranscriptionCancelled
         """
         if not self.available:
-            logger.warning("Diarização não disponível")
-            return []
+            raise DiarizationNotAvailableError(self.unavailable_reason)
+
+        import torch
+
+        pipeline = self._load_pipeline()
+        if audio is None:
+            audio = load_audio(audio_path)
+        # Em memória: dispensa o torchcodec, que exige DLLs do FFmpeg
+        source = {'waveform': torch.from_numpy(audio).unsqueeze(0), 'sample_rate': SAMPLE_RATE}
+
+        def hook(*_args, **_kwargs):
+            if is_cancelled():
+                raise TranscriptionCancelled()
+
+        kwargs = {'hook': hook}
+        if num_speakers:
+            kwargs['num_speakers'] = num_speakers
 
         try:
-            # Carregar pipeline
-            pipeline = self._load_pipeline()
-            if pipeline is None:
-                return []
-
-            logger.info(f"Processando diarização: {audio_path}")
-
-            # Executar diarização
             try:
-                diarization = pipeline(audio_path)
-            except Exception as cuda_error:
-                if "CUDA" in str(cuda_error) and self.device == "cuda":
-                    logger.warning("Erro CUDA na diarização, tentando CPU...")
-
-                    # Limpar cache e tentar CPU
-                    if self.torch_available:
-                        try:
-                            import torch
-                            torch.cuda.empty_cache()
-                        except Exception:
-                            pass
-
-                    # Recarregar pipeline em CPU
-                    self.pipeline = None
-                    self.device = "cpu"
-                    pipeline = self._load_pipeline()
-
-                    if pipeline:
-                        diarization = pipeline(audio_path)
-                    else:
-                        return []
-                else:
+                output = pipeline(source, **kwargs)
+            except TranscriptionCancelled:
+                raise
+            except Exception as e:
+                if self.device != "cuda" or "cuda" not in str(e).lower():
                     raise
-
-            # Extrair segmentos
-            speakers = []
-            for turn, _, speaker in diarization.itertracks(yield_label=True):
-                speaker_data = {
-                    'start': float(turn.start),
-                    'end': float(turn.end),
-                    'speaker': speaker,
-                    'duration': float(turn.end - turn.start)
-                }
-                speakers.append(speaker_data)
-
-            # Ordenar por tempo de início
-            speakers.sort(key=lambda x: x['start'])
-
-            logger.info(f"Diarização concluída: {len(speakers)} segmentos, "
-                       f"{len(set(s['speaker'] for s in speakers))} oradores")
-
-            return speakers
-
+                logger.warning(f"Erro de GPU na diarização, tentando CPU: {e}")
+                torch.cuda.empty_cache()
+                self.device = "cpu"
+                output = pipeline.to(torch.device("cpu"))(source, **kwargs)
+        except TranscriptionCancelled:
+            raise
         except Exception as e:
-            logger.error(f"Erro na diarização: {e}")
-            return []
+            raise DiarizationProcessError(audio_path, str(e)) from e
+
+        # pyannote 4: versão sem sobreposição, feita para combinar com transcrição
+        annotation = getattr(output, 'exclusive_speaker_diarization', output)
+        turns = [
+            {'start': float(turn.start), 'end': float(turn.end), 'speaker': label,
+             'duration': float(turn.end - turn.start)}
+            for turn, _, label in annotation.itertracks(yield_label=True)
+        ]
+        turns.sort(key=lambda t: t['start'])
+        self._name_speakers(turns)
+
+        logger.info(f"Diarização concluída: {len(turns)} turnos, {len({t['speaker'] for t in turns})} oradores")
+        return turns
+
+    @staticmethod
+    def _name_speakers(turns: List[dict]):
+        """Troca SPEAKER_00 por 'Orador 1', na ordem em que cada um fala pela primeira vez"""
+        names: Dict[str, str] = {}
+        for turn in turns:
+            label = turn['speaker']
+            turn['speaker'] = names.setdefault(label, f"Orador {len(names) + 1}")
 
     def merge_with_transcription(self, transcription_segments: List[Dict],
-                               speaker_segments: List[Dict]) -> List[Dict]:
+                                 speaker_segments: List[Dict]) -> List[Dict]:
         """
-        Combina segmentos de transcrição com informações de oradores
-        
-        Args:
-            transcription_segments: Segmentos da transcrição
-            speaker_segments: Segmentos dos oradores
-            
-        Returns:
-            Segmentos combinados com informações de orador
+        Atribui um orador a cada palavra (ou ao segmento, se não houver palavras).
+
+        Sem voz detectada no trecho, o orador fica vazio: não se atribui fala a alguém
+        sem indício.
         """
         if not speaker_segments:
             return transcription_segments
 
-        try:
-            merged_segments = []
+        merged = []
+        for segment in transcription_segments:
+            segment = dict(segment)
+            words = segment.get('words') or []
+            if words:
+                words = [
+                    {**w, 'speaker': self._find_speaker_for_segment(w['start'], w['end'], speaker_segments)}
+                    for w in words
+                ]
+                self._smooth(words)
+                segment['words'] = words
 
-            for segment in transcription_segments:
-                start_time = segment.get('start', 0)
-                end_time = segment.get('end', start_time)
+            start, end = segment.get('start', 0), segment.get('end', segment.get('start', 0))
+            speaker = self._find_speaker_for_segment(start, end, speaker_segments)
+            segment['speaker'] = speaker
+            segment['speaker_confidence'] = self._calculate_speaker_confidence(
+                start, end, speaker, speaker_segments
+            )
+            merged.append(segment)
+        return merged
 
-                # Encontrar orador para este segmento
-                speaker = self._find_speaker_for_segment(
-                    start_time, end_time, speaker_segments
-                )
-
-                # Adicionar informação do orador
-                enhanced_segment = segment.copy()
-                enhanced_segment['speaker'] = speaker
-                enhanced_segment['speaker_confidence'] = self._calculate_speaker_confidence(
-                    start_time, end_time, speaker, speaker_segments
-                )
-
-                merged_segments.append(enhanced_segment)
-
-            return merged_segments
-
-        except Exception as e:
-            logger.error(f"Erro ao combinar transcrição com diarização: {e}")
-            return transcription_segments
+    @staticmethod
+    def _smooth(words: List[dict]):
+        """Uma palavra isolada entre duas do mesmo orador é imprecisão de fronteira"""
+        for before, word, after in zip(words, words[1:], words[2:]):
+            if before['speaker'] == after['speaker'] != word['speaker']:
+                word['speaker'] = before['speaker']
 
     def _find_speaker_for_segment(self, start: float, end: float,
-                                speaker_segments: List[Dict]) -> str:
-        """Encontra o orador mais provável para um segmento"""
-        try:
-            # Calcular sobreposição com cada segmento de orador
-            best_speaker = "SPEAKER_00"  # padrão
-            max_overlap = 0
+                                  speaker_segments: List[Dict]) -> str:
+        """Orador com maior sobreposição; senão, o turno vizinho muito próximo; senão, vazio"""
+        overlaps: Dict[str, float] = {}
+        nearest, nearest_distance = "", _NEAREST_TURN_SECONDS
 
-            segment_duration = end - start
+        for turn in speaker_segments:
+            overlap = min(end, turn['end']) - max(start, turn['start'])
+            if overlap > 0:
+                overlaps[turn['speaker']] = overlaps.get(turn['speaker'], 0) + overlap
+            elif -overlap <= nearest_distance:
+                nearest, nearest_distance = turn['speaker'], -overlap
 
-            for speaker_seg in speaker_segments:
-                # Calcular sobreposição
-                overlap_start = max(start, speaker_seg['start'])
-                overlap_end = min(end, speaker_seg['end'])
-                overlap_duration = max(0, overlap_end - overlap_start)
-
-                # Calcular porcentagem de sobreposição
-                if segment_duration > 0:
-                    overlap_percent = overlap_duration / segment_duration
-
-                    if overlap_percent > max_overlap:
-                        max_overlap = overlap_percent
-                        best_speaker = speaker_seg['speaker']
-
-            return best_speaker
-
-        except Exception as e:
-            logger.error(f"Erro ao encontrar orador: {e}")
-            return "SPEAKER_00"
+        return max(overlaps, key=overlaps.get) if overlaps else nearest
 
     def _calculate_speaker_confidence(self, start: float, end: float,
-                                    speaker: str, speaker_segments: List[Dict]) -> float:
-        """Calcula confiança da atribuição do orador"""
-        try:
-            total_overlap = 0
-            segment_duration = end - start
-
-            for speaker_seg in speaker_segments:
-                if speaker_seg['speaker'] == speaker:
-                    overlap_start = max(start, speaker_seg['start'])
-                    overlap_end = min(end, speaker_seg['end'])
-                    overlap_duration = max(0, overlap_end - overlap_start)
-                    total_overlap += overlap_duration
-
-            if segment_duration > 0:
-                return min(1.0, total_overlap / segment_duration)
-
+                                      speaker: str, speaker_segments: List[Dict]) -> float:
+        """Fração do trecho coberta pelos turnos do orador"""
+        if end <= start:
             return 0.0
-
-        except Exception as e:
-            logger.error(f"Erro ao calcular confiança: {e}")
-            return 0.0
+        covered = sum(
+            max(0.0, min(end, t['end']) - max(start, t['start']))
+            for t in speaker_segments if t['speaker'] == speaker
+        )
+        return min(1.0, covered / (end - start))
 
     def get_speaker_statistics(self, segments: List[Dict]) -> Dict[str, Any]:
-        """Gera estatísticas dos oradores"""
-        try:
-            if not segments:
-                return {}
+        """Estatísticas por orador, na ordem de aparição"""
+        groups: Dict[str, List[Dict]] = {}
+        for segment in segments:
+            groups.setdefault(segment.get('speaker') or 'Não identificado', []).append(segment)
 
-            stats = {}
-            speakers = set(seg.get('speaker', 'UNKNOWN') for seg in segments)
-
-            for speaker in speakers:
-                speaker_segments = [seg for seg in segments if seg.get('speaker') == speaker]
-
-                total_duration = sum(
-                    seg.get('end', 0) - seg.get('start', 0)
-                    for seg in speaker_segments
-                )
-
-                total_words = sum(
-                    len(seg.get('text', '').split())
-                    for seg in speaker_segments
-                )
-
-                stats[speaker] = {
-                    'segments_count': len(speaker_segments),
-                    'total_duration': total_duration,
-                    'total_words': total_words,
-                    'avg_segment_duration': total_duration / len(speaker_segments) if speaker_segments else 0,
-                    'words_per_minute': (total_words / total_duration * 60) if total_duration > 0 else 0
-                }
-
-            return stats
-
-        except Exception as e:
-            logger.error(f"Erro ao gerar estatísticas: {e}")
-            return {}
+        stats = {}
+        for speaker, items in groups.items():
+            duration = sum(s.get('end', 0) - s.get('start', 0) for s in items)
+            words = sum(len(s.get('text', '').split()) for s in items)
+            stats[speaker] = {
+                'segments_count': len(items),
+                'total_duration': duration,
+                'total_words': words,
+                'avg_segment_duration': duration / len(items),
+                'words_per_minute': words / duration * 60 if duration > 0 else 0,
+            }
+        return stats

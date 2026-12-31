@@ -43,13 +43,53 @@ class UserSettings:
     def set_diarization_enabled(self, enabled: bool):
         self.settings.setValue("transcription/diarization", enabled)
 
+    def get_hotwords(self) -> str:
+        return self.settings.value("transcription/hotwords", "")
+
+    def set_hotwords(self, words: str):
+        self.settings.setValue("transcription/hotwords", words)
+
+    # --- Apresentação da transcrição ---
+
+    def get_view_mode(self) -> str:
+        return self.settings.value("transcript/mode", "frase")
+
+    def set_view_mode(self, mode: str):
+        self.settings.setValue("transcript/mode", mode)
+
+    def get_interval(self) -> int:
+        return self.settings.value("transcript/interval", 30, type=int)
+
+    def set_interval(self, seconds: int):
+        self.settings.setValue("transcript/interval", seconds)
+
+    def get_export_option(self, name: str, default):
+        return self.settings.value(f"export/{name}", default, type=type(default))
+
+    def set_export_option(self, name: str, value):
+        self.settings.setValue(f"export/{name}", value)
+
+    def get_burn_subtitles(self) -> bool:
+        return self.settings.value("export/burn_subtitles", True, type=bool)
+
+    def set_burn_subtitles(self, burn: bool):
+        self.settings.setValue("export/burn_subtitles", burn)
+
+    def get_translation_accepted(self) -> bool:
+        return self.settings.value("translation/accepted", False, type=bool)
+
+    def set_translation_accepted(self, accepted: bool):
+        self.settings.setValue("translation/accepted", accepted)
+
     # --- Tema ---
 
     def get_theme(self) -> str:
-        return self.settings.value("ui/theme", "light")
+        # "ui/theme" gravava "light" mesmo com a janela sempre escura ao abrir, por isso
+        # não indica uma escolha. A chave nova começa pelo visual que o programa já tinha.
+        return self.settings.value("ui/theme_choice", "dark")
 
     def set_theme(self, theme: str):
-        self.settings.setValue("ui/theme", theme)
+        self.settings.setValue("ui/theme_choice", theme)
 
     # --- Player de áudio ---
 
@@ -66,12 +106,6 @@ class UserSettings:
 
     def set_window_geometry(self, geometry: bytes):
         self.settings.setValue("ui/geometry", geometry)
-
-    def get_window_state(self) -> bytes:
-        return self.settings.value("ui/state", None)
-
-    def set_window_state(self, state: bytes):
-        self.settings.setValue("ui/state", state)
 
     # --- Último diretório ---
 
@@ -94,6 +128,23 @@ class UserSettings:
 
     def set_vram_fraction(self, fraction: int):
         self.settings.setValue("hardware/vram_fraction", fraction)
+
+    def has_vram_fraction(self) -> bool:
+        return self.settings.contains("hardware/vram_fraction")
+
+    def get_gpu_index(self) -> int:
+        """Número da GPU escolhida, ou -1 para automático"""
+        return self.settings.value("hardware/gpu_index", -1, type=int)
+
+    def set_gpu_index(self, index: int):
+        self.settings.setValue("hardware/gpu_index", index)
+
+    def get_workers(self) -> int:
+        """Workers escolhidos, ou 0 para o valor recomendado"""
+        return self.settings.value("hardware/workers", 0, type=int)
+
+    def set_workers(self, workers: int):
+        self.settings.setValue("hardware/workers", workers)
 
     # --- Ollama ---
 

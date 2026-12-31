@@ -6,8 +6,9 @@
 Aplicativo de transcrição de áudio/vídeo com IA avançada
 """
 
+import logging
+import os
 import sys
-from pathlib import Path
 
 # Configurar encoding UTF-8 para Windows
 if sys.platform == 'win32':
@@ -52,18 +53,20 @@ def main():
             print(f"   - {dep}")
         print("\n💡 Execute: pip install -r requirements.txt")
 
-        # Gerar requirements.txt se não existir
-        req_path = Path("requirements.txt")
-        if not req_path.exists():
-            req_path.write_text(dep_manager.generate_requirements())
-            print("✅ Arquivo requirements.txt criado!")
-
     # Iniciar aplicação
     logger.info("Speech Scribe Pro V3 iniciando...")
     window = SpeechScribeProV3()
     window.show()
 
-    return app.exec()
+    exit_code = app.exec()
+
+    from speech_scribe.gui.threads import ThreadKeeper
+    if ThreadKeeper.any_running():
+        # Uma consulta à internet ou ao Ollama não pode ser interrompida. Sair normalmente
+        # destruiria a thread ainda ativa e o Windows mostraria "parou de funcionar".
+        logging.shutdown()
+        os._exit(exit_code)
+    return exit_code
 
 
 if __name__ == "__main__":

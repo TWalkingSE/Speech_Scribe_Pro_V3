@@ -3,116 +3,11 @@
 
 """
 🧪 Testes da Fase 4 - Speech Scribe Pro V3
-Testes para: Plugins, Exporters
+Testes para: Exporters
 """
 
 
 import pytest
-
-
-class TestPluginBase:
-    """Testes para classes base de plugins"""
-
-    def test_plugin_info(self):
-        """Testa criação de PluginInfo"""
-        from speech_scribe.plugins.base import PluginInfo, PluginType
-
-        info = PluginInfo(
-            name="Test Plugin",
-            version="1.0.0",
-            description="Plugin de teste",
-            author="Tester",
-            plugin_type=PluginType.ANALYSIS
-        )
-
-        assert info.name == "Test Plugin"
-        assert info.version == "1.0.0"
-        assert info.plugin_type == PluginType.ANALYSIS
-
-    def test_plugin_info_to_dict(self):
-        """Testa serialização de PluginInfo"""
-        from speech_scribe.plugins.base import PluginInfo, PluginType
-
-        info = PluginInfo(
-            name="Test",
-            version="1.0",
-            description="Desc",
-            author="Author",
-            plugin_type=PluginType.EXPORT
-        )
-
-        d = info.to_dict()
-
-        assert d['name'] == "Test"
-        assert d['type'] == "EXPORT"
-
-    def test_plugin_types(self):
-        """Testa todos os tipos de plugin"""
-        from speech_scribe.plugins.base import PluginType
-
-        assert PluginType.TRANSCRIPTION
-        assert PluginType.ANALYSIS
-        assert PluginType.EXPORT
-        assert PluginType.PRE_PROCESSOR
-        assert PluginType.POST_PROCESSOR
-
-
-class TestPluginManager:
-    """Testes para PluginManager"""
-
-    @pytest.fixture
-    def manager(self, tmp_path):
-        """Fixture de manager"""
-        from speech_scribe.plugins.manager import PluginManager
-        return PluginManager(plugins_dir=tmp_path)
-
-    def test_init(self, manager):
-        """Testa inicialização"""
-        assert manager.plugins_dir.exists()
-
-    def test_available_hooks(self, manager):
-        """Testa hooks disponíveis"""
-        assert 'pre_transcription' in manager.AVAILABLE_HOOKS
-        assert 'post_transcription' in manager.AVAILABLE_HOOKS
-        assert 'on_error' in manager.AVAILABLE_HOOKS
-
-    def test_execute_hook_empty(self, manager):
-        """Testa execução de hook vazio"""
-        results = manager.execute_hook('post_transcription', {})
-
-        assert results == []
-
-    def test_get_plugins_info_empty(self, manager):
-        """Testa listagem de plugins vazia"""
-        info = manager.get_plugins_info()
-
-        assert info == []
-
-
-class TestWordCounterPlugin:
-    """Testes para plugin de exemplo"""
-
-    @pytest.fixture
-    def plugin(self):
-        """Fixture do plugin"""
-        from speech_scribe.plugins.examples.word_counter import WordCounterPlugin
-        return WordCounterPlugin()
-
-    def test_get_info(self, plugin):
-        """Testa informações do plugin"""
-        info = plugin.get_info()
-
-        assert info.name == "Word Counter"
-        assert "1.0.0" in info.version
-
-    def test_analyze(self, plugin):
-        """Testa análise de texto"""
-        text = "Esta é uma frase de teste. Esta é outra frase."
-        result = plugin.analyze(text)
-
-        assert result['total_words'] > 0
-        assert result['total_sentences'] == 2
-        assert 'top_words' in result
 
 
 class TestExporters:
@@ -229,13 +124,8 @@ class TestExportManager:
 
     def test_available_formats(self, manager):
         """Testa formatos disponíveis"""
-        formats = manager.get_available_formats()
-
-        assert len(formats) >= 6
-        format_keys = [f['key'] for f in formats]
-        assert 'txt' in format_keys
-        assert 'json' in format_keys
-        assert 'srt' in format_keys
+        for key in ('txt', 'json', 'srt', 'vtt', 'docx', 'html', 'csv'):
+            assert manager.get_exporter(key) is not None, key
 
     def test_get_exporter(self, manager):
         """Testa obter exportador"""

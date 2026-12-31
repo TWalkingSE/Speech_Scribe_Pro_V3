@@ -33,16 +33,20 @@ python -m speech_scribe.cli transcribe <arquivos> [opções]
 
 | Opção | Padrão | Descrição |
 |-------|--------|-----------|
-| `-m, --model` | `small` | Modelo Whisper |
+| `-m, --model` | `small` | Modelo Whisper, inclusive `large-v3-turbo` |
 | `-l, --language` | `auto` | Idioma do áudio |
-| `-o, --output` | - | Diretório/arquivo de saída |
-| `-f, --format` | `txt` | Formato: txt, json, srt, vtt |
+| `-o, --output` | - | Arquivo ou pasta de saída. É tratado como pasta, e criado, se terminar em barra ou se houver mais de um áudio |
+| `-f, --format` | `txt` | Formato: txt, json, srt, vtt, docx, html, csv |
 | `--diarize` | - | Habilitar diarização |
-| `--timestamps` | - | Incluir timestamps no TXT |
+| `--speakers` | - | Número de oradores, se conhecido |
+| `--timestamps` | - | Incluir tempos em txt, docx e html |
+| `--timestamp-mode` | `frase` | Agrupar por `frase`, `paragrafo`, `intervalo` ou `palavra` |
+| `--interval` | `30` | Segundos por bloco no modo `intervalo` |
+| `--vocabulary` | - | Nomes, siglas e termos do áudio, separados por vírgula |
 | `--device` | `auto` | Forçar dispositivo: auto, cpu, cuda |
 | `--embed-subtitle` | - | Embutir legenda no vídeo via FFmpeg |
-| `--burn-in` | `True` | Queimar legenda no vídeo ao embutir |
-| `--keep-srt` | `True` | Manter arquivo SRT ao embutir legenda |
+| `--burn-in` / `--no-burn-in` | `--burn-in` | Gravar a legenda na imagem, ou adicioná-la como faixa que o player liga e desliga |
+| `--keep-srt` / `--no-keep-srt` | `--keep-srt` | Manter o arquivo SRT ao embutir legenda |
 
 **Exemplos:**
 
@@ -59,9 +63,19 @@ python -m speech_scribe.cli t *.mp3 -o transcritos/
 # Com diarização
 python -m speech_scribe.cli t reuniao.mp3 --diarize --timestamps
 
+# Documento Word com o tempo de cada frase
+python -m speech_scribe.cli t depoimento.mp3 -m large-v3 -l pt -f docx --timestamps
+
+# Um bloco de texto a cada minuto
+python -m speech_scribe.cli t aula.mp3 --timestamps --timestamp-mode intervalo --interval 60
+
 # Embutir legenda diretamente no vídeo
 python -m speech_scribe.cli t video.mp4 -f srt --embed-subtitle
 ```
+
+Com `--timestamps`, cada linha do TXT sai como `[00:00:03 - 00:00:07] Orador 1: texto`. Sem a opção, o TXT traz só o texto corrido.
+
+Os curingas (`*.mp3`) também funcionam no PowerShell e no Prompt de Comando.
 
 ---
 
@@ -128,6 +142,7 @@ python -m speech_scribe.cli batch <arquivos> [opções]
 | `-w, --workers` | `2` | Opção aceita, mas o fluxo atual da CLI processa arquivos em sequência |
 | `--analyze` | - | Opção reservada; não altera a saída consolidada atual |
 | `--embed-subtitle` | - | Embute legendas em vídeos transcritos via FFmpeg |
+| `--timestamps`, `--timestamp-mode`, `--interval`, `--vocabulary` | - | Iguais às de `transcribe` |
 
 **Exemplos:**
 
@@ -176,56 +191,12 @@ python -m speech_scribe.cli s --hardware
 python -m speech_scribe.cli s --all --json
 ```
 
----
-
-### config (c)
-
-Gerencia configurações.
-
-```bash
-python -m speech_scribe.cli config <ação> [opções]
-```
-
-**Ações:**
-
-| Ação | Descrição |
-|------|-----------|
-| `show` | Mostra configurações |
-| `set` | Define valor |
-| `reset` | Reseta para padrões |
-| `export` | Exporta para arquivo |
-| `import` | Importa de arquivo |
-
-**Opções:**
-
-| Opção | Descrição |
-|-------|-----------|
-| `--key` | Chave de configuração |
-| `--value` | Valor para definir |
-| `--file` | Arquivo para import/export |
-
-**Exemplos:**
-
-```bash
-# Ver configurações
-python -m speech_scribe.cli c show
-
-# Definir valor
-python -m speech_scribe.cli c set --key transcription.model_size --value medium
-
-# Exportar
-python -m speech_scribe.cli c export --file config_backup.json
-
-# Resetar
-python -m speech_scribe.cli c reset
-```
-
 ## Códigos de Saída
 
 | Código | Significado |
 |--------|-------------|
 | `0` | Sucesso |
-| `1` | Erro geral |
+| `1` | Erro geral, ou pelo menos um arquivo não transcrito |
 | `130` | Cancelado pelo usuário (Ctrl+C) |
 
 ## Integração com Scripts

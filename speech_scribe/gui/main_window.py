@@ -7,14 +7,14 @@ Janela principal da aplicação de transcrição
 Arquitetura modular - importa dos módulos do pacote speech_scribe
 """
 
-import json
+import copy
 import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict
 
 try:
-    from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+    from PyQt6.QtCore import Qt, QThread, QTimer, QUrl, pyqtSignal
     from PyQt6.QtGui import QKeySequence, QShortcut, QTextCursor
     from PyQt6.QtWidgets import (
         QApplication,
@@ -22,16 +22,17 @@ try:
         QComboBox,
         QDialog,
         QFileDialog,
+        QFrame,
         QGridLayout,
         QGroupBox,
         QHBoxLayout,
         QHeaderView,
+        QInputDialog,
         QLabel,
         QLineEdit,
         QListWidget,
         QMainWindow,
         QMessageBox,
-        QProgressBar,
         QProgressDialog,
         QPushButton,
         QScrollArea,
@@ -51,13 +52,16 @@ except ImportError:
     PyQt6_available = False
 
 from speech_scribe.core.analysis import SmartAnalyzer
-from speech_scribe.core.config import AppConfig
+from speech_scribe.core.audio_io import probe_audio
+from speech_scribe.core.config import LANGUAGES, WHISPER_MODELS, AppConfig
 from speech_scribe.core.dependencies import SmartDependencyManager
 from speech_scribe.core.diarization import SpeakerDiarization
+from speech_scribe.core.exceptions import TranscriptionCancelled
 from speech_scribe.core.hardware import ModernHardwareDetector
 from speech_scribe.core.i18n import get_i18n
 from speech_scribe.core.settings import get_user_settings
-from speech_scribe.core.transcription import IntelligentTranscriptionEngine
+from speech_scribe.core.timed_text import MODE_PARAGRAPH, render
+from speech_scribe.core.transcription import IntelligentTranscriptionEngine, TranscriptionOptions
 from speech_scribe.core.version_checker import check_for_updates, get_update_message
 from speech_scribe.utils.logger import logger
 
@@ -72,7 +76,7 @@ except ImportError:
 
 # Importar exportadores
 try:
-    from speech_scribe.core.exporters import DOCXExporter, JSONExporter, SRTExporter, TXTExporter, VTTExporter
+    from speech_scribe.core.exporters import get_export_manager
     EXPORTERS_AVAILABLE = True
 except (ImportError, Exception):
     EXPORTERS_AVAILABLE = False
@@ -100,7 +104,9 @@ except ImportError:
     SUBTITLE_EMBEDDER_AVAILABLE = False
 
 if PyQt6_available:
-    from speech_scribe.gui.threads import AnalysisThread, TranscriptionThread
+    from speech_scribe.gui.export_dialog import ExportDialog
+    from speech_scribe.gui.threads import AnalysisThread, FunctionWorker, ThreadKeeper, TranscriptionThread
+    from speech_scribe.gui.timed_transcript import TimedTranscriptWidget
     from speech_scribe.gui.widgets import ModernUIBuilder
 
     # Importar módulos opcionais de GUI
@@ -143,8 +149,19 @@ if PyQt6_available:
 
             self.current_file = None
             self.transcription_result = None
-            self.speaker_segments = None
-            self._is_cancelled = False
+            self.threads = ThreadKeeper()
+            self.transcription_thread = None  # transcrição em andamento
+            self._subtitle_worker = None
+            self._chat_worker = None
+            self._player_file = None  # arquivo aberto no player
+            self._current_preset = None
+
+            # Correções vão para o histórico pouco depois da última edição
+            self._history_id = None
+            self._save_timer = QTimer(self)
+            self._save_timer.setSingleShot(True)
+            self._save_timer.setInterval(2000)
+            self._save_timer.timeout.connect(self._save_edits)
 
             # Melhorias: Histórico e Presets
             if ENHANCEMENTS_AVAILABLE:
@@ -207,19 +224,19 @@ if PyQt6_available:
             main_layout.addWidget(header)
 
             # Área principal com tabs
-            tab_widget = QTabWidget()
+            tab_widget = self.tabs = QTabWidget()
 
             # Tab 1: Transcrição
             transcription_tab = self._create_transcription_tab()
-            tab_widget.addTab(transcription_tab, self.i18n.t("tab_transcription"))
+            tab_widget.addTab(self._scrollable(transcription_tab), self.i18n.t("tab_transcription"))
 
             # Tab 2: Análise
             analysis_tab = self._create_analysis_tab()
-            tab_widget.addTab(analysis_tab, self.i18n.t("tab_analysis"))
+            tab_widget.addTab(self._scrollable(analysis_tab), self.i18n.t("tab_analysis"))
 
             # Tab 3: Configurações
             settings_tab = self._create_settings_tab()
-            tab_widget.addTab(settings_tab, self.i18n.t("tab_settings"))
+            tab_widget.addTab(self._scrollable(settings_tab), self.i18n.t("tab_settings"))
 
             # Tab 4: Processamento em Lote
             if BATCH_AVAILABLE:
@@ -236,10 +253,19 @@ if PyQt6_available:
             # Status bar moderna
             self._create_status_bar()
 
+        @staticmethod
+        def _scrollable(content: QWidget) -> QScrollArea:
+            """Em janelas pequenas o conteúdo rola, em vez de ser esmagado"""
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setFrameShape(QFrame.Shape.NoFrame)
+            area.setWidget(content)
+            return area
+
         def _create_header(self) -> QWidget:
             """Cria cabeçalho moderno"""
             header = QWidget()
-            header.setMaximumHeight(80)
+            header.setMaximumHeight(60)
             layout = QHBoxLayout(header)
 
             # Logo/Título
@@ -267,7 +293,6 @@ if PyQt6_available:
             if THEMES_AVAILABLE:
                 self.theme_btn = QPushButton("🌙 Tema Escuro")
                 self.theme_btn.setToolTip("Alternar entre tema claro e escuro")
-                self.theme_btn.setMaximumWidth(120)
                 layout.addWidget(self.theme_btn)
 
             return header
@@ -285,11 +310,12 @@ if PyQt6_available:
             self.drop_label = file_selector.drop_label
 
             # Configurações de transcrição
-            config_group = QGroupBox("Configurações de Transcrição")
-            config_layout = QGridLayout(config_group)
+            self.config_group = config_group = QGroupBox("Configurações de Transcrição")
+            config_layout = QVBoxLayout(config_group)
+            row = QHBoxLayout()
 
             # Preset de qualidade
-            config_layout.addWidget(QLabel("Preset:"), 0, 0)
+            row.addWidget(QLabel("Preset:"))
             self.preset_combo = QComboBox()
             if self.preset_manager:
                 self.preset_combo.addItems(self.preset_manager.get_preset_names())
@@ -297,63 +323,78 @@ if PyQt6_available:
             else:
                 self.preset_combo.addItems(["Balanceado", "Rápido", "Máxima Qualidade"])
             self.preset_combo.setToolTip("Perfis pré-configurados para diferentes cenários")
-            config_layout.addWidget(self.preset_combo, 0, 1)
+            if self.preset_manager:
+                for i in range(self.preset_combo.count()):
+                    preset = self.preset_manager.get_by_name(self.preset_combo.itemText(i))
+                    self.preset_combo.setItemData(i, preset.description, Qt.ItemDataRole.ToolTipRole)
+            row.addWidget(self.preset_combo, 1)
 
-            # Modelo
-            config_layout.addWidget(QLabel("Modelo:"), 0, 2)
+            # Modelo: começa pelo recomendado para o hardware
+            row.addWidget(QLabel("Modelo:"))
             self.model_combo = QComboBox()
-            self.model_combo.addItems(["tiny", "base", "small", "medium", "large-v2", "large-v3"])
-
-            # Selecionar automaticamente o modelo recomendado pelo hardware
+            self.model_combo.addItems(WHISPER_MODELS)
             recommended_model = self.hardware.optimizations.get('recommended_model', 'small')
             model_index = self.model_combo.findText(recommended_model)
             if model_index >= 0:
                 self.model_combo.setCurrentIndex(model_index)
-
             self.model_combo.setToolTip(f"Modelo recomendado para seu hardware: {recommended_model}")
-            config_layout.addWidget(self.model_combo, 0, 3)
+            row.addWidget(self.model_combo, 1)
 
             # Idioma
-            config_layout.addWidget(QLabel("Idioma:"), 1, 0)
+            row.addWidget(QLabel("Idioma:"))
             self.lang_combo = QComboBox()
-            self.lang_combo.addItems(["auto", "pt", "en", "es", "fr", "de"])
-            config_layout.addWidget(self.lang_combo, 1, 1)
+            self.lang_combo.addItems(LANGUAGES)
+            row.addWidget(self.lang_combo, 1)
+            config_layout.addLayout(row)
 
             # Diarização (separação de vozes)
+            row = QHBoxLayout()
             self.diarization_check = QCheckBox("🎭 Reconhecimento de Oradores")
-            self.diarization_check.setToolTip("Identifica diferentes oradores no áudio\nRequer token do Hugging Face")
             self.diarization_check.setEnabled(self.diarization.available)
-            config_layout.addWidget(self.diarization_check, 1, 2)
+            row.addWidget(self.diarization_check)
 
-            # Status da diarização
-            diarization_status = QLabel()
+            # Informar quantas pessoas falam melhora a separação de vozes
+            self.speakers_spin = QSpinBox()
+            self.speakers_spin.setRange(0, 20)
+            self.speakers_spin.setSpecialValueText(self.i18n.t("num_speakers_auto"))
+            self.speakers_spin.setToolTip(self.i18n.t("num_speakers"))
+            self.speakers_spin.setEnabled(False)
+            self.diarization_check.toggled.connect(self.speakers_spin.setEnabled)
             if self.diarization.available:
-                diarization_status.setText("✅ Disponível")
-                diarization_status.setStyleSheet("color: green; font-size: 11px;")
+                self.diarization_check.setToolTip("Identifica diferentes oradores no áudio")
+                row.addWidget(QLabel(self.i18n.t("num_speakers")))
+                row.addWidget(self.speakers_spin)
             else:
-                diarization_status.setText("❌ Indisponível (verifique .env)")
-                diarization_status.setStyleSheet("color: red; font-size: 11px;")
-            config_layout.addWidget(diarization_status, 1, 3)
+                self.diarization_check.setToolTip(self.diarization.unavailable_reason)
+                row.addWidget(QLabel("❌ Indisponível (verifique .env)"))
+            row.addSpacing(24)
 
             # Embutir legenda em vídeo
             self.embed_subtitle_check = QCheckBox("🎬 Embutir Legenda no Vídeo")
             self.embed_subtitle_check.setToolTip(
-                "Após transcrever um vídeo, embutir a legenda diretamente no arquivo.\n"
+                "Após transcrever um vídeo, criar uma cópia dele com a legenda.\n"
                 "Requer FFmpeg instalado no sistema."
             )
-            ffmpeg_ok = SUBTITLE_EMBEDDER_AVAILABLE and check_ffmpeg() if SUBTITLE_EMBEDDER_AVAILABLE else False
+            ffmpeg_ok = SUBTITLE_EMBEDDER_AVAILABLE and check_ffmpeg()
             self.embed_subtitle_check.setEnabled(ffmpeg_ok)
-            config_layout.addWidget(self.embed_subtitle_check, 2, 0, 1, 2)
+            row.addWidget(self.embed_subtitle_check)
 
-            # Status do FFmpeg
-            ffmpeg_status = QLabel()
-            if SUBTITLE_EMBEDDER_AVAILABLE and ffmpeg_ok:
-                ffmpeg_status.setText("✅ FFmpeg disponível")
-                ffmpeg_status.setStyleSheet("color: green; font-size: 11px;")
-            else:
-                ffmpeg_status.setText("❌ FFmpeg não encontrado")
-                ffmpeg_status.setStyleSheet("color: red; font-size: 11px;")
-            config_layout.addWidget(ffmpeg_status, 2, 2, 1, 2)
+            self.subtitle_mode_combo = QComboBox()
+            self.subtitle_mode_combo.addItem(self.i18n.t("subtitle_burned"), True)
+            self.subtitle_mode_combo.addItem(self.i18n.t("subtitle_track"), False)
+            row.addWidget(self.subtitle_mode_combo if ffmpeg_ok else QLabel("❌ FFmpeg não encontrado"))
+            row.addStretch()
+            config_layout.addLayout(row)
+
+            # Vocabulário: nomes próprios e siglas que o modelo costuma errar
+            row = QHBoxLayout()
+            row.addWidget(QLabel(self.i18n.t("vocabulary")))
+            self.hotwords_edit = QLineEdit()
+            self.hotwords_edit.setPlaceholderText(self.i18n.t("vocabulary_hint"))
+            row.addWidget(self.hotwords_edit)
+            config_layout.addLayout(row)
+
+            layout.addWidget(config_group)
 
             # Botão de transcrição e histórico
             btn_layout = QHBoxLayout()
@@ -378,7 +419,16 @@ if PyQt6_available:
             self.queue_btn.clicked.connect(self._toggle_queue)
             btn_layout.addWidget(self.queue_btn)
 
-            config_layout.addLayout(btn_layout, 3, 0, 1, 4)
+            # Recolhe as opções para dar espaço à transcrição
+            self.options_btn = QPushButton(self.i18n.t("options"))
+            self.options_btn.setMinimumHeight(40)
+            self.options_btn.setCheckable(True)
+            self.options_btn.setChecked(True)
+            self.options_btn.setToolTip(self.i18n.t("options_tip"))
+            self.options_btn.toggled.connect(config_group.setVisible)
+            btn_layout.addWidget(self.options_btn)
+
+            layout.addLayout(btn_layout)
 
             # Fila de transcrição (oculta por padrão)
             self.queue_widget = QWidget()
@@ -401,23 +451,22 @@ if PyQt6_available:
 
             self.queue_list = QListWidget()
             self.queue_list.setMaximumHeight(120)
-            self.queue_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+            self.queue_list.setToolTip(self.i18n.t("batch_open_tip"))
+            self.queue_list.itemDoubleClicked.connect(self._queue_open_item)
             queue_layout.addWidget(self.queue_list)
 
             self.queue_widget.hide()
             layout.addWidget(self.queue_widget)
 
-            # Estado da fila
-            self._transcription_queue = []
-            self._queue_index = -1
-
-            layout.addWidget(config_group)
+            # Estado da fila: itens {'path', 'icon', 'error', 'record_id'}
+            self._queue_items = []
+            self._queue_current = None
 
             # Painel de progresso
             progress_panel = self.ui_builder.create_progress_panel(self)
             layout.addWidget(progress_panel)
-            self.progress_bar = progress_panel.findChild(QProgressBar)
-            self.status_label = progress_panel.findChildren(QLabel)[1]
+            self.progress_bar = progress_panel.progress_bar
+            self.status_label = progress_panel.status_label
 
             # Resultado da transcrição
             result_group = QGroupBox("Resultado da Transcrição")
@@ -454,9 +503,13 @@ if PyQt6_available:
             self.search_widget.hide()
             result_layout.addWidget(self.search_widget)
 
-            self.result_text = QTextEdit()
-            self.result_text.setPlaceholderText("O resultado da transcrição aparecerá aqui...")
-            result_layout.addWidget(self.result_text)
+            self.transcript = TimedTranscriptWidget()
+            self.transcript.edited.connect(self._save_timer.start)
+            self.transcript.seek_requested.connect(self._seek_in_result)
+            self.transcript.mode_changed.connect(
+                lambda _mode: self._on_search_text_changed(self.search_input.text())
+            )
+            result_layout.addWidget(self.transcript, 1)
 
             # Botões de ação
             action_layout = QHBoxLayout()
@@ -481,6 +534,11 @@ if PyQt6_available:
                 self.translate_btn.setToolTip("Traduzir transcrição para outro idioma")
                 action_layout.addWidget(self.translate_btn)
 
+            self.subtitle_btn = QPushButton(self.i18n.t("subtitle_video"))
+            self.subtitle_btn.setToolTip(self.i18n.t("subtitle_video_tip"))
+            self.subtitle_btn.setEnabled(ffmpeg_ok)
+            action_layout.addWidget(self.subtitle_btn)
+
             action_layout.addStretch()
 
             result_layout.addLayout(action_layout)
@@ -500,7 +558,7 @@ if PyQt6_available:
             else:
                 self.waveform = None
 
-            layout.addWidget(result_group)
+            layout.addWidget(result_group, 1)
 
             return tab
 
@@ -547,6 +605,16 @@ if PyQt6_available:
             ollama_types_layout.addWidget(self.ollama_keywords_check, 1, 1)
             ollama_types_layout.addWidget(self.ollama_correction_check, 2, 0)
             ollama_types_layout.addWidget(self.ollama_reasoning_check, 2, 1)
+
+            self.ollama_minutes_check = QCheckBox(self.i18n.t("minutes_check"))
+            ollama_types_layout.addWidget(self.ollama_minutes_check, 3, 0)
+
+            self.ollama_investigation_check = QCheckBox(self.i18n.t("investigation_check"))
+            self.ollama_investigation_check.setToolTip(self.i18n.t("investigation_tip"))
+            self.ollama_investigation_check.toggled.connect(
+                lambda checked: checked and self.use_ollama_check.setChecked(True)
+            )
+            ollama_types_layout.addWidget(self.ollama_investigation_check, 3, 1)
 
             ollama_layout.addLayout(ollama_types_layout)
 
@@ -630,16 +698,20 @@ if PyQt6_available:
             hw_layout = QGridLayout(hw_group)
 
             hw_layout.addWidget(QLabel("Dispositivo:"), 0, 0)
-            device_combo = QComboBox()
-            device_combo.addItems(["auto", "cpu", "cuda"])
-            device_combo.setCurrentText(self.hardware.optimizations['device'])
-            hw_layout.addWidget(device_combo, 0, 1)
+            self._auto_device = self.hardware.optimizations['device']
+            self.device_combo = QComboBox()
+            self.device_combo.addItems(["auto", "cpu"])
+            if self.hardware.info['cuda_functional']:
+                self.device_combo.addItem("cuda")
+            self.device_combo.currentTextChanged.connect(self._on_device_changed)
+            hw_layout.addWidget(self.device_combo, 0, 1)
 
             hw_layout.addWidget(QLabel("Workers:"), 1, 0)
-            workers_spin = QSpinBox()
-            workers_spin.setRange(1, 16)
-            workers_spin.setValue(self.hardware.optimizations['num_workers'])
-            hw_layout.addWidget(workers_spin, 1, 1)
+            self.workers_spin = QSpinBox()
+            self.workers_spin.setRange(1, 16)
+            self.workers_spin.setValue(self.hardware.optimizations['num_workers'])
+            self.workers_spin.valueChanged.connect(self._on_workers_changed)
+            hw_layout.addWidget(self.workers_spin, 1, 1)
 
             # Configurações específicas de GPU
             if self.hardware.info['cuda_functional']:
@@ -648,10 +720,10 @@ if PyQt6_available:
                 if len(gpu_list) > 1:
                     hw_layout.addWidget(QLabel("GPU:"), 2, 0)
                     self.gpu_device_combo = QComboBox()
-                    self.gpu_device_combo.addItem("Auto (Melhor GPU)")
+                    self.gpu_device_combo.addItem("Auto (Melhor GPU)", -1)
                     for gpu in gpu_list:
                         self.gpu_device_combo.addItem(
-                            f"GPU {gpu['id']}: {gpu['name']} ({gpu['vram_total_gb']:.1f}GB)"
+                            f"GPU {gpu['id']}: {gpu['name']} ({gpu['vram_total_gb']:.1f}GB)", gpu['id']
                         )
                     self.gpu_device_combo.currentIndexChanged.connect(self._on_gpu_device_changed)
                     hw_layout.addWidget(self.gpu_device_combo, 2, 1)
@@ -793,14 +865,6 @@ if PyQt6_available:
         def _create_status_bar(self):
             """Cria barra de status moderna"""
             status_bar = self.statusBar()
-            status_bar.setStyleSheet("""
-                QStatusBar {
-                    background-color: #2b2b2b;
-                    color: #ffffff;
-                    border-top: 1px solid #555555;
-                }
-            """)
-
             # Status principal
             self.status_message = QLabel("Pronto")
             status_bar.addWidget(self.status_message)
@@ -812,6 +876,7 @@ if PyQt6_available:
         def _create_batch_tab(self) -> QWidget:
             """Cria aba de processamento em lote"""
             self.batch_widget = BatchProcessorWidget(self.engine, self.diarization)
+            self.batch_widget.item_opened.connect(self._open_batch_item)
             return self.batch_widget
 
         def _create_streaming_tab(self) -> QWidget:
@@ -820,10 +885,18 @@ if PyQt6_available:
             self.streaming_widget.transcription_ready.connect(self._on_streaming_transcription)
             return self.streaming_widget
 
-        def _on_streaming_transcription(self, text: str):
-            """Callback quando transcrição do microfone está pronta"""
-            self.result_text.setPlainText(text)
+        def _on_streaming_transcription(self, result: dict):
+            """Recebe a transcrição do microfone, com tempos"""
+            self._show_result(result, record_id=self._add_to_history(result))
             self.status_message.setText("Transcrição do microfone recebida")
+            self.tabs.setCurrentIndex(0)
+
+        def _open_batch_item(self, item):
+            """Abre um resultado do lote para conferir e corrigir"""
+            if item.record_id is None:
+                item.record_id = self._add_to_history(item.result)
+            self._show_result(item.result, record_id=item.record_id)
+            self.tabs.setCurrentIndex(0)
 
         # ================================
         # EVENT CONNECTIONS (direct references, no findChildren)
@@ -849,6 +922,7 @@ if PyQt6_available:
                 self.send_btn.clicked.connect(self._send_chat_message)
                 self.chat_input.returnPressed.connect(self._send_chat_message)
                 self.history_btn.clicked.connect(self._show_history)
+                self.subtitle_btn.clicked.connect(self._subtitle_current_video)
 
                 if self.preset_manager:
                     self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
@@ -925,190 +999,146 @@ if PyQt6_available:
         # ================================
 
         def _validate_audio_file(self, file_path: str) -> bool:
-            """Valida se o arquivo é um áudio/vídeo válido antes de transcrever"""
+            """Confere se há áudio no arquivo antes de carregar o modelo"""
             try:
-                import warnings
-
-                import librosa
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", message="PySoundFile failed")
-                    warnings.filterwarnings("ignore", message="librosa.core.audio.__audioread_load")
-                    duration = librosa.get_duration(path=file_path)
-                if duration <= 0:
-                    QMessageBox.warning(self, self.i18n.t("warning"),
-                        "Arquivo de áudio inválido ou vazio (duração = 0).")
-                    return False
+                probe_audio(file_path)
                 return True
             except Exception as e:
                 logger.warning(f"Validação do arquivo falhou: {e}")
-                reply = QMessageBox.question(
-                    self, self.i18n.t("warning"),
-                    f"Não foi possível validar o arquivo:\n{e}\n\nDeseja tentar transcrever mesmo assim?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes
-                )
-                return reply == QMessageBox.StandardButton.Yes
+                QMessageBox.warning(self, self.i18n.t("warning"), f"Não foi possível ler o áudio:\n{e}")
+                return False
+
+        def _build_options(self) -> TranscriptionOptions:
+            """Junta as escolhas da tela e do preset"""
+            preset = self._current_preset
+            diarize = self.diarization_check.isChecked() and self.diarization.available
+            return TranscriptionOptions(
+                model=self.model_combo.currentText(),
+                language=self.lang_combo.currentText(),
+                beam_size=preset.beam_size if preset else None,
+                best_of=preset.best_of if preset else None,
+                vad_filter=preset.vad_filter if preset else True,
+                vad_threshold=preset.vad_threshold if preset else 0.5,
+                hotwords=self.hotwords_edit.text().strip(),
+                diarize=diarize,
+                num_speakers=self.speakers_spin.value() or None,
+            )
+
+        def _run_transcription(self, file_path: str, on_completed, on_error, on_cancelled):
+            """Inicia a transcrição de um arquivo, avulso ou da fila"""
+            self._flush_edits()
+            self._load_audio_player(file_path)
+            self.transcript.begin_live()
+            self.options_btn.setChecked(False)
+            self.progress_bar.setValue(0)
+
+            thread = TranscriptionThread(file_path, self._build_options(), self.engine, self.diarization)
+            self.transcription_thread = thread
+            thread.progress.connect(self.progress_bar.setValue)
+            thread.status.connect(self._update_status)
+            thread.segment_ready.connect(self.transcript.append_live)
+            thread.completed.connect(on_completed)
+            thread.error.connect(on_error)
+            thread.cancelled.connect(on_cancelled)
+
+            self.transcribe_btn.setEnabled(False)
+            self.transcribe_btn.setText("🔄 Transcrevendo...")
+            self.queue_start_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(True)
+            self.threads.start(thread)
+            logger.info(f"Transcrição iniciada: {file_path}")
 
         def start_transcription(self):
             """Inicia transcrição do arquivo"""
-            try:
-                if not self.current_file:
-                    QMessageBox.warning(self, "Aviso", "Selecione um arquivo primeiro!")
-                    return
+            if self.transcription_thread is not None or self._queue_current is not None:
+                return  # o atalho Ctrl+T não respeita o botão desativado
+            if not self.current_file:
+                QMessageBox.warning(self, "Aviso", "Selecione um arquivo primeiro!")
+                return
+            if not Path(self.current_file).exists():
+                QMessageBox.critical(self, "Erro", "Arquivo não encontrado!")
+                return
+            if not self._validate_audio_file(self.current_file):
+                return
 
-                if not Path(self.current_file).exists():
-                    QMessageBox.critical(self, "Erro", "Arquivo não encontrado!")
-                    return
-
-                if not self._validate_audio_file(self.current_file):
-                    return
-
-                self._is_cancelled = False
-
-                enable_diarization = (
-                    self.diarization_check.isChecked() and
-                    self.diarization.available
-                )
-
-                self.transcription_thread = TranscriptionThread(
-                    self.current_file,
-                    self.model_combo.currentText(),
-                    self.lang_combo.currentText(),
-                    self.engine,
-                    self.diarization,
-                    enable_diarization
-                )
-
-                self.transcription_thread.progress.connect(self._update_progress)
-                self.transcription_thread.finished.connect(self._transcription_finished)
-                self.transcription_thread.error.connect(self._transcription_error)
-                self.transcription_thread.status.connect(self._update_status)
-                self.transcription_thread.model_loading.connect(self._on_model_loading)
-
-                # UI state during transcription
-                self.transcribe_btn.setEnabled(False)
-                self.transcribe_btn.setText("🔄 Transcrevendo...")
-                self.cancel_btn.setEnabled(True)
-
-                self.transcription_thread.start()
-                logger.info(f"Transcrição iniciada: {self.current_file}")
-
-            except Exception as e:
-                logger.error(f"Erro ao iniciar transcrição: {e}")
-                QMessageBox.critical(self, "Erro", f"Erro ao iniciar transcrição: {e}")
+            self._run_transcription(
+                self.current_file,
+                on_completed=self._transcription_finished,
+                on_error=self._transcription_error,
+                on_cancelled=self._transcription_cancelled,
+            )
 
         def _cancel_transcription(self):
-            """Cancela a transcrição em andamento de forma segura"""
-            self._is_cancelled = True
-            if hasattr(self, 'transcription_thread') and self.transcription_thread.isRunning():
+            """Pede o cancelamento. A tela só é liberada quando a thread parar."""
+            if self.transcription_thread is not None:
                 self.transcription_thread.cancel()
-                self.status_label.setText("Cancelando transcrição...")
                 self.cancel_btn.setEnabled(False)
-                # Esperar thread finalizar sem bloquear UI por muito tempo
-                if not self.transcription_thread.wait(5000):
-                    # Só usa terminate como último recurso
-                    logger.warning("Thread não respondeu ao cancel, forçando terminate")
-                    self.transcription_thread.terminate()
-                    self.transcription_thread.wait(2000)
+                self.status_label.setText("Cancelando transcrição...")
+            elif self._subtitle_worker is not None:
+                self._subtitle_worker.cancel()
+                self.cancel_btn.setEnabled(False)
+                self.status_label.setText("Cancelando legenda...")
+
+        def _transcription_cancelled(self):
+            """Chamado quando a transcrição realmente parou"""
             self._restore_transcription_ui()
+            self._restore_previous_result()
+            self.progress_bar.setValue(0)
             self.status_label.setText("Transcrição cancelada pelo usuário")
             logger.info("Transcrição cancelada pelo usuário")
 
+        def _restore_previous_result(self):
+            """Volta a mostrar o que estava na tela antes de uma tentativa sem resultado"""
+            if self.transcription_result:
+                self.transcript.set_result(self.transcription_result)
+            else:
+                self.transcript.clear()
+
         def _restore_transcription_ui(self):
             """Restaura o estado da UI após transcrição"""
+            self.transcription_thread = None
             self.transcribe_btn.setEnabled(True)
-            self.transcribe_btn.setText("🎯 Iniciar Transcrição")
+            self.transcribe_btn.setText(self.i18n.t("start_transcription"))
+            self.queue_start_btn.setEnabled(True)
             self.cancel_btn.setEnabled(False)
-
-        def _on_model_loading(self, message: str):
-            """Mostra indicador de carregamento de modelo"""
-            if message:
-                self.status_label.setText(f"⏳ {message}")
-                self.transcribe_btn.setText("⏳ Carregando modelo...")
-                QApplication.processEvents()
-            else:
-                self.transcribe_btn.setText("🔄 Transcrevendo...")
-
-        def _update_progress(self, value):
-            """Atualiza barra de progresso"""
-            if not self._is_cancelled:
-                self.progress_bar.setValue(value)
 
         def _update_status(self, message):
             """Atualiza mensagem de status"""
-            if not self._is_cancelled:
+            if self.cancel_btn.isEnabled():  # senão, está cancelando
                 self.status_label.setText(message)
             logger.info(f"Status: {message}")
 
+        def _show_result(self, result: dict, record_id=None):
+            """Torna um resultado o conteúdo atual da tela"""
+            self._flush_edits()
+            self.transcription_result = result
+            self._history_id = record_id
+            self.transcript.set_result(result)
+            self.options_btn.setChecked(False)
+            self._on_search_text_changed(self.search_input.text())
+
         def _transcription_finished(self, result):
             """Chamado quando transcrição termina"""
-            if self._is_cancelled:
-                return
+            self._restore_transcription_ui()
+            self._show_result(result, record_id=self._add_to_history(result))
 
-            try:
-                self.transcription_result = result
+            status_msg = f"Concluído em {result.get('processing_time', 0):.1f}s"
+            if result.get('speaker_stats'):
+                status_msg += f" | {len(result['speaker_stats'])} oradores detectados"
+            if not result.get('text'):
+                status_msg += " | Nenhuma fala detectada no áudio"
+            self.status_label.setText(status_msg)
+            logger.info(f"Transcrição concluída: {len(result['text'])} caracteres")
 
-                if 'speaker_segments' in result:
-                    self.speaker_segments = result['speaker_segments']
-
-                # Formatar texto com informações de oradores
-                if result.get('diarization_enabled', False) and 'segments' in result:
-                    formatted_text = self._format_text_with_speakers(result['segments'])
-                    self.result_text.setPlainText(formatted_text)
-
-                    if 'speaker_stats' in result:
-                        self._show_speaker_stats(result['speaker_stats'])
-                else:
-                    self.result_text.setPlainText(result['text'])
-
-                self._restore_transcription_ui()
-
-                status_msg = f"Concluído em {result.get('processing_time', 0):.1f}s"
-                if result.get('diarization_enabled', False):
-                    num_speakers = len(set(seg.get('speaker', '') for seg in result.get('segments', [])))
-                    status_msg += f" | {num_speakers} oradores detectados"
-
-                self.status_label.setText(status_msg)
-                logger.info(f"Transcrição concluída: {len(result['text'])} caracteres")
-
-                # Salvar no histórico
-                self._save_to_history(result)
-
-                # Embutir legenda no vídeo se solicitado
-                if (self.embed_subtitle_check.isChecked() and
-                    self.current_file and
-                    SUBTITLE_EMBEDDER_AVAILABLE and
-                    is_video_file(self.current_file)):
-                    self._embed_subtitle_in_video(result)
-
-            except Exception as e:
-                logger.error(f"Erro ao processar resultado: {e}")
-
-        def _format_text_with_speakers(self, segments):
-            """Formata texto incluindo informações dos oradores"""
-            try:
-                formatted_lines = []
-                current_speaker = None
-
-                for segment in segments:
-                    speaker = segment.get('speaker', 'SPEAKER_00')
-                    text = segment.get('text', '').strip()
-                    start = segment.get('start', 0)
-
-                    if text:
-                        if speaker != current_speaker:
-                            if current_speaker is not None:
-                                formatted_lines.append("")
-                            formatted_lines.append(f"[{speaker}] ({start:.1f}s)")
-                            current_speaker = speaker
-
-                        formatted_lines.append(text)
-
-                return "\n".join(formatted_lines)
-
-            except Exception as e:
-                logger.error(f"Erro ao formatar texto com oradores: {e}")
-                return "\n".join(seg.get('text', '') for seg in segments)
+            if result.get('speaker_stats'):
+                self._show_speaker_stats(result['speaker_stats'])
+            if result.get('diarization_error'):
+                QMessageBox.warning(
+                    self, self.i18n.t("warning"),
+                    f"{self.i18n.t('diarization_failed')}\n\n{result['diarization_error']}"
+                )
+            if self._wants_subtitle(result):
+                self._embed_subtitle(result)
 
         def _show_speaker_stats(self, speaker_stats):
             """Exibe estatísticas dos oradores em um diálogo"""
@@ -1151,59 +1181,81 @@ if PyQt6_available:
 
         def _transcription_error(self, error_msg):
             """Chamado quando há erro na transcrição"""
-            if self._is_cancelled:
+            self._restore_transcription_ui()
+            self._restore_previous_result()
+            self.status_label.setText("A transcrição falhou")
+            QMessageBox.critical(self, "Erro na Transcrição", error_msg)
+
+        # ================================
+        # SUBTITLES
+        # ================================
+
+        @staticmethod
+        def _result_file(result) -> str:
+            """Arquivo de mídia que deu origem ao resultado"""
+            return ((result or {}).get('source') or {}).get('file') or ''
+
+        def _wants_subtitle(self, result: dict) -> bool:
+            return bool(
+                SUBTITLE_EMBEDDER_AVAILABLE
+                and self.embed_subtitle_check.isChecked()
+                and result.get('segments')
+                and is_video_file(self._result_file(result))
+            )
+
+        def _subtitle_current_video(self):
+            """Legenda o vídeo com a transcrição da tela, já corrigida ou traduzida"""
+            result = self.transcription_result
+            if not result or not result.get('segments'):
+                QMessageBox.warning(self, "Aviso", "Faça uma transcrição primeiro!")
                 return
-            try:
-                self._restore_transcription_ui()
-                QMessageBox.critical(self, "Erro na Transcrição", error_msg)
-                logger.error(f"Erro na transcrição: {error_msg}")
-            except Exception as e:
-                logger.error(f"Erro ao processar erro: {e}")
+            video = self._result_file(result)
+            if not is_video_file(video) or not Path(video).exists():
+                QMessageBox.warning(self, self.i18n.t("warning"), self.i18n.t("subtitle_not_video"))
+                return
+            self._flush_edits()
+            self._embed_subtitle(result)
 
-        def _embed_subtitle_in_video(self, result: dict):
-            """Embutir legenda no vídeo após transcrição"""
-            try:
-                if not SUBTITLE_EMBEDDER_AVAILABLE:
+        def _embed_subtitle(self, result: dict, on_done=None):
+            """
+            Embute a legenda em segundo plano.
+
+            on_done(erro, cancelado) substitui os avisos na tela, para não parar a fila.
+            """
+            burn_in = self.subtitle_mode_combo.currentData()
+
+            def report(error: str, message: str = "", cancelled: bool = False):
+                self._subtitle_worker = None
+                self.subtitle_btn.setEnabled(True)
+                self.cancel_btn.setEnabled(self.transcription_thread is not None)
+                self.status_label.setText(error or "Legenda embutida com sucesso!")
+                if on_done:
+                    on_done(error, cancelled)
+                elif cancelled:
                     return
-
-                self.status_label.setText("Embutindo legenda no vídeo...")
-                QApplication.processEvents()
-
-                embed_result = embed_subtitle_from_transcription(
-                    self.current_file,
-                    result,
-                    burn_in=True,
-                    keep_srt=True,
-                    progress_callback=lambda msg: self.status_label.setText(msg)
-                )
-
-                if embed_result.success:
-                    self.status_label.setText(
-                        f"Legenda embutida com sucesso! Arquivo: {Path(embed_result.output_path).name}"
-                    )
-                    QMessageBox.information(
-                        self,
-                        "Legenda Embutida",
-                        f"Legenda embutida com sucesso!\n\n"
-                        f"Vídeo: {embed_result.output_path}\n"
-                        f"SRT: {embed_result.srt_path}"
-                    )
-                    logger.info(f"Legenda embutida: {embed_result.output_path}")
+                elif error:
+                    QMessageBox.warning(self, "Erro ao Embutir Legenda", error)
                 else:
-                    QMessageBox.warning(
-                        self,
-                        "Erro ao Embutir Legenda",
-                        f"Não foi possível embutir a legenda:\n{embed_result.error}"
-                    )
-                    logger.error(f"Erro ao embutir legenda: {embed_result.error}")
+                    QMessageBox.information(self, "Legenda Embutida", message)
 
-            except Exception as e:
-                logger.error(f"Erro ao embutir legenda: {e}")
-                QMessageBox.warning(
-                    self,
-                    "Erro",
-                    f"Erro ao embutir legenda no vídeo:\n{e}"
+            def finished(outcome):
+                report(
+                    "" if outcome.success else f"Não foi possível embutir a legenda:\n{outcome.error}",
+                    f"Vídeo: {outcome.output_path}\nSRT: {outcome.srt_path}",
                 )
+
+            worker = FunctionWorker(lambda w: embed_subtitle_from_transcription(
+                self._result_file(result), result, burn_in=burn_in,
+                progress_callback=w.status.emit, is_cancelled=w.is_cancelled,
+            ))
+            worker.status.connect(self.status_label.setText)
+            worker.succeeded.connect(finished)
+            worker.failed.connect(lambda e: report(f"Não foi possível embutir a legenda:\n{e}"))
+            worker.cancelled.connect(lambda: report("Legenda cancelada", cancelled=True))
+            self._subtitle_worker = worker
+            self.subtitle_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(True)
+            self.threads.start(worker)
 
         # ================================
         # TEXT ACTIONS
@@ -1212,7 +1264,7 @@ if PyQt6_available:
         def _copy_text(self):
             """Copia texto para área de transferência"""
             try:
-                text = self.result_text.toPlainText()
+                text = self.transcript.text()
                 if text:
                     QApplication.clipboard().setText(text)
                     self.status_label.setText("Texto copiado para área de transferência!")
@@ -1224,35 +1276,34 @@ if PyQt6_available:
 
         def _clear_transcription(self):
             """Limpa a transcrição atual"""
-            try:
-                if not self.result_text.toPlainText():
-                    return
+            if self.transcription_thread is not None or not self.transcript.text():
+                return
 
-                reply = QMessageBox.question(
-                    self,
-                    "Confirmar",
-                    "Deseja limpar a transcrição atual?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No
-                )
+            reply = QMessageBox.question(
+                self,
+                "Confirmar",
+                "Deseja limpar a transcrição atual?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
 
-                if reply == QMessageBox.StandardButton.Yes:
-                    self.result_text.clear()
-                    self.transcription_result = None
-                    self.speaker_segments = None
-                    self.current_file = None
-                    self.file_edit.clear()
-                    self.progress_bar.setValue(0)
-                    self.status_label.setText("Transcrição limpa")
-                    logger.info("Transcrição limpa pelo usuário")
-
-            except Exception as e:
-                logger.error(f"Erro ao limpar transcrição: {e}")
+            self._flush_edits()
+            self.transcript.clear()
+            self.options_btn.setChecked(True)
+            self.transcription_result = None
+            self._history_id = None
+            self.current_file = None
+            self.file_edit.clear()
+            self.progress_bar.setValue(0)
+            self.status_label.setText("Transcrição limpa")
+            logger.info("Transcrição limpa pelo usuário")
 
         def _save_file(self):
             """Salva resultado em arquivo"""
             try:
-                text = self.result_text.toPlainText()
+                text = self.transcript.text()
                 if not text:
                     QMessageBox.warning(self, "Aviso", "Nenhum texto para salvar!")
                     return
@@ -1260,7 +1311,7 @@ if PyQt6_available:
                 filename, _ = QFileDialog.getSaveFileName(
                     self,
                     "Salvar Transcrição",
-                    f"transcricao_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
+                    f"{self._default_name()}.txt",
                     "Arquivo de Texto (*.txt);;Todos os arquivos (*.*)"
                 )
 
@@ -1273,73 +1324,42 @@ if PyQt6_available:
                 logger.error(f"Erro ao salvar arquivo: {e}")
                 QMessageBox.critical(self, "Erro", f"Erro ao salvar arquivo: {e}")
 
+        def _default_name(self) -> str:
+            """Nome sugerido: o do áudio de origem"""
+            source = self._result_file(self.transcription_result)
+            stem = Path(source).stem if source else datetime.now().strftime('%Y%m%d_%H%M%S')
+            return f"{stem}_transcricao"
+
         def _export_file(self):
-            """Exporta resultado em formato avançado usando exportadores modulares"""
-            try:
-                if not self.transcription_result:
-                    QMessageBox.warning(self, "Aviso", "Nenhuma transcrição para exportar!")
-                    return
+            """Exporta a transcrição no formato e com as opções escolhidas"""
+            result = self.transcription_result
+            if not result or not result.get('text'):
+                QMessageBox.warning(self, "Aviso", "Nenhuma transcrição para exportar!")
+                return
+            if not EXPORTERS_AVAILABLE:
+                QMessageBox.critical(self, "Erro", "Módulo de exportação não disponível!")
+                return
 
-                filter_str = "JSON (*.json);;TXT (*.txt)"
-                if EXPORTERS_AVAILABLE:
-                    filter_str = "JSON (*.json);;TXT (*.txt);;SRT (*.srt);;VTT (*.vtt);;DOCX (*.docx)"
+            dialog = ExportDialog(self.user_settings, bool(result.get('segments')), self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            fmt = dialog.format()
+            folder = self.user_settings.get_last_directory()
+            filename, _ = QFileDialog.getSaveFileName(
+                self, self.i18n.t("export_title"),
+                str(Path(folder) / f"{self._default_name()}.{fmt}"),
+                f"{fmt.upper()} (*.{fmt})"
+            )
+            if not filename:
+                return
 
-                filename, selected_filter = QFileDialog.getSaveFileName(
-                    self,
-                    "Exportar Transcrição",
-                    f"transcricao_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
-                    filter_str
-                )
-
-                if not filename:
-                    return
-
-                if EXPORTERS_AVAILABLE:
-                    exporters = {
-                        '.txt': TXTExporter(),
-                        '.json': JSONExporter(),
-                        '.srt': SRTExporter(),
-                        '.vtt': VTTExporter(),
-                        '.docx': DOCXExporter(),
-                    }
-                    ext = Path(filename).suffix.lower()
-                    exporter = exporters.get(ext)
-                    if exporter:
-                        result = exporter.export(self.transcription_result, Path(filename))
-                        if result.success:
-                            self.status_label.setText(f"Exportado: {Path(filename).name}")
-                            logger.info(f"Arquivo exportado via {exporter.format_name}: {filename}")
-                        else:
-                            QMessageBox.critical(self, "Erro", f"Falha na exportação: {result.error}")
-                        return
-
-                # Fallback para exportação básica
-                if filename.endswith('.json'):
-                    export_data = {
-                        "metadata": {
-                            "file": self.current_file,
-                            "timestamp": datetime.now().isoformat(),
-                            "model": self.model_combo.currentText(),
-                            "language": self.lang_combo.currentText()
-                        },
-                        "transcription": self.transcription_result
-                    }
-                    Path(filename).write_text(
-                        json.dumps(export_data, ensure_ascii=False, indent=2),
-                        encoding='utf-8'
-                    )
-                else:
-                    Path(filename).write_text(
-                        self.transcription_result['text'],
-                        encoding='utf-8'
-                    )
-
-                self.status_label.setText(f"Exportado: {Path(filename).name}")
-                logger.info(f"Arquivo exportado: {filename}")
-
-            except Exception as e:
-                logger.error(f"Erro ao exportar arquivo: {e}")
-                QMessageBox.critical(self, "Erro", f"Erro ao exportar arquivo: {e}")
+            outcome = get_export_manager().export(
+                result, Path(filename), fmt, **dialog.options(self.transcript.interval())
+            )
+            if outcome.success:
+                self.status_label.setText(f"Exportado: {Path(outcome.output_path).name}")
+            else:
+                QMessageBox.critical(self, "Erro", f"Falha na exportação: {outcome.error}")
 
         # ================================
         # ANALYSIS
@@ -1385,6 +1405,10 @@ if PyQt6_available:
                         ollama_types.append('correction')
                     if self.ollama_reasoning_check.isChecked():
                         ollama_types.append('reasoning')
+                    if self.ollama_minutes_check.isChecked():
+                        ollama_types.append('minutes')
+                    if self.ollama_investigation_check.isChecked():
+                        ollama_types.append('investigation')
 
                 if not basic_analyses and not ollama_types:
                     QMessageBox.warning(self, "Aviso", "Selecione pelo menos uma opção de análise!")
@@ -1411,18 +1435,21 @@ if PyQt6_available:
                 self.analyze_btn.setEnabled(False)
 
                 # Iniciar thread de análise
+                segments = self.transcription_result.get('segments')
                 self.analysis_thread = AnalysisThread(
                     self.analyzer, transcription_text,
-                    selected_model, ollama_types, basic_analyses
+                    selected_model, ollama_types, basic_analyses,
+                    timed_text=render(segments, MODE_PARAGRAPH) if segments else None,
+                    segments=copy.deepcopy(segments),
                 )
                 self.analysis_thread.progress.connect(self.analysis_progress.setValue)
                 self.analysis_thread.status.connect(
                     lambda msg: self.analysis_progress.setLabelText(msg)
                 )
-                self.analysis_thread.finished.connect(self._on_analysis_finished)
+                self.analysis_thread.completed.connect(self._on_analysis_finished)
                 self.analysis_thread.error.connect(self._on_analysis_error)
                 self.analysis_progress.canceled.connect(self._on_analysis_canceled)
-                self.analysis_thread.start()
+                self.threads.start(self.analysis_thread)
 
             except Exception as e:
                 logger.error(f"Erro ao iniciar análise: {e}")
@@ -1432,8 +1459,7 @@ if PyQt6_available:
             """Callback quando análise termina com sucesso"""
             self.analyze_btn.setEnabled(True)
             if hasattr(self, 'analysis_progress') and self.analysis_progress:
-                self.analysis_progress.setValue(100)
-                self.analysis_progress.close()
+                self._close_analysis_progress()
             self._display_analysis_results(results)
             logger.info("Análise com IA concluída com sucesso")
 
@@ -1441,14 +1467,19 @@ if PyQt6_available:
             """Callback quando análise falha"""
             self.analyze_btn.setEnabled(True)
             if hasattr(self, 'analysis_progress') and self.analysis_progress:
-                self.analysis_progress.close()
+                self._close_analysis_progress()
             QMessageBox.critical(self, "Erro", f"Erro durante análise: {error_msg}")
 
+        def _close_analysis_progress(self):
+            """Fecha sem emitir 'canceled', que o QProgressDialog dispara ao ser fechado"""
+            self.analysis_progress.canceled.disconnect(self._on_analysis_canceled)
+            self.analysis_progress.close()
+
         def _on_analysis_canceled(self):
-            """Callback quando análise é cancelada"""
-            if hasattr(self, 'analysis_thread') and self.analysis_thread.isRunning():
-                self.analysis_thread.terminate()
-                self.analysis_thread.wait(2000)
+            """Pede o cancelamento; o resultado da etapa em andamento é descartado"""
+            self.analysis_thread.cancel()
+            self.analysis_thread.progress.disconnect()
+            self.analysis_thread.status.disconnect()
             self.analyze_btn.setEnabled(True)
             logger.info("Análise cancelada pelo usuário")
 
@@ -1456,8 +1487,11 @@ if PyQt6_available:
             """Exibe resultados da análise em uma janela dedicada"""
             try:
                 from speech_scribe.gui.analysis_dialog import AnalysisResultsDialog
-                dialog = AnalysisResultsDialog(results, self)
+                dialog = AnalysisResultsDialog(results, self, self.transcription_result)
+                dialog.play_requested.connect(self._play_excerpt)
                 dialog.exec()
+                if self.audio_player:
+                    self.audio_player.player.pause()
             except Exception as e:
                 logger.error(f"Erro ao exibir resultados: {e}")
                 QMessageBox.critical(self, "Erro", f"Erro ao exibir resultados: {str(e)}")
@@ -1467,60 +1501,44 @@ if PyQt6_available:
         # ================================
 
         def _check_ollama_status(self):
-            """Verifica status do Ollama na inicialização"""
-            try:
-                self.ollama_status.setText("Status: Verificando...")
+            """Consulta o Ollama em segundo plano: pode demorar vários segundos"""
+            self.ollama_status.setText("Status: Verificando...")
+            if not self.analyzer.ollama_available:
+                self.ollama_status.setText("Status: ❌ Ollama não disponível")
+                return
 
-                if self.analyzer.ollama_available:
-                    try:
-                        manager = self.analyzer.ollama_analyzer.manager
-                        available_models = manager.get_available_models()
+            manager = self.analyzer.ollama_analyzer.manager
+            worker = FunctionWorker(
+                lambda w: (manager.get_available_models(), manager.gpu_info, manager.get_model_gpu_status())
+            )
+            worker.succeeded.connect(self._show_ollama_status)
+            worker.failed.connect(lambda e: self.ollama_status.setText("Status: ❌ Erro ao conectar"))
+            self.threads.start(worker)
 
-                        if available_models:
-                            current_selection = self.ollama_model_combo.currentText()
-                            saved_selection = self.user_settings.get_ollama_model()
-                            self.ollama_model_combo.clear()
-                            self.ollama_model_combo.addItem("Auto (Melhor Disponível)")
-                            for model in available_models:
-                                self.ollama_model_combo.addItem(model)
+        def _show_ollama_status(self, info):
+            """Preenche a lista de modelos e o status"""
+            available_models, gpu_info, gpu_status = info
+            if not available_models:
+                self.ollama_status.setText("Status: ⚠️ Ollama desligado ou sem modelos")
+                return
 
-                            preferred_selection = current_selection
-                            if not preferred_selection or preferred_selection == "Auto (Melhor Disponível)":
-                                preferred_selection = saved_selection
+            auto = "Auto (Melhor Disponível)"
+            selection = self.ollama_model_combo.currentText()
+            if not selection or selection == auto:
+                selection = self.user_settings.get_ollama_model()
+            self.ollama_model_combo.clear()
+            self.ollama_model_combo.addItems([auto, *available_models])
+            index = self.ollama_model_combo.findText(selection)
+            if index >= 0:
+                self.ollama_model_combo.setCurrentIndex(index)
 
-                            preferred_index = self.ollama_model_combo.findText(preferred_selection)
-                            if preferred_index >= 0:
-                                self.ollama_model_combo.setCurrentIndex(preferred_index)
-
-                            gpu_label = ""
-                            if manager.gpu_info:
-                                gpu_name = manager.gpu_info['name']
-                                vram = manager.gpu_info['vram_total_gb']
-                                gpu_label = f" | GPU: {gpu_name} ({vram:.0f}GB)"
-
-                            # Verificar status GPU dos modelos carregados
-                            gpu_status = manager.get_model_gpu_status()
-                            gpu_loaded_label = ""
-                            if gpu_status.get("loaded"):
-                                processor = gpu_status.get("processor", "")
-                                context_length = gpu_status.get("context_length", "?")
-                                gpu_loaded_label = f" | {processor} | ctx={context_length}"
-
-                            self.ollama_status.setText(
-                                f"Status: ✅ {len(available_models)} modelo(s){gpu_label}{gpu_loaded_label}"
-                            )
-                            logger.info(f"Ollama: {', '.join(available_models)}")
-                        else:
-                            self.ollama_status.setText("Status: ⚠️ Ollama instalado, mas sem modelos")
-                    except Exception as e:
-                        self.ollama_status.setText("Status: ❌ Erro ao conectar")
-                        logger.error(f"Erro ao verificar modelos Ollama: {e}")
-                else:
-                    self.ollama_status.setText("Status: ❌ Ollama não disponível")
-
-            except Exception as e:
-                logger.error(f"Erro ao verificar status do Ollama: {e}")
-                self.ollama_status.setText("Status: ❌ Erro na verificação")
+            status = f"Status: ✅ {len(available_models)} modelo(s)"
+            if gpu_info:
+                status += f" | GPU: {gpu_info['name']} ({gpu_info['vram_total_gb']:.0f}GB)"
+            if gpu_status.get("loaded"):
+                status += f" | {gpu_status.get('processor', '')} | ctx={gpu_status.get('context_length', '?')}"
+            self.ollama_status.setText(status)
+            logger.info(f"Ollama: {', '.join(available_models)}")
 
         def _refresh_ollama_models(self):
             """Atualiza lista de modelos Ollama"""
@@ -1550,47 +1568,41 @@ if PyQt6_available:
                 QMessageBox.critical(self, "Erro", f"Erro ao iniciar chat: {str(e)}")
 
         def _send_chat_message(self):
-            """Envia mensagem no chat com IA"""
-            try:
-                question = self.chat_input.text().strip()
-                if not question:
-                    return
+            """Envia a pergunta ao Ollama em segundo plano"""
+            question = self.chat_input.text().strip()
+            if not question or self._chat_worker is not None:
+                return
+            self.chat_input.clear()
+            self.chat_history.append(f"👤 Você: {question}")
 
-                self.chat_input.clear()
-                self.chat_history.append(f"👤 Você: {question}")
+            text = (self.transcription_result or {}).get('text', '')
+            if not text.strip():
+                self.chat_history.append("🤖 IA: Nenhuma transcrição disponível.")
+                return
+            if not self.analyzer.ollama_available:
+                self.chat_history.append("🤖 IA: Ollama não está disponível. Instale e configure o Ollama.")
+                return
 
-                if not self.transcription_result:
-                    self.chat_history.append("🤖 IA: Nenhuma transcrição disponível.")
-                    return
+            model = self.ollama_model_combo.currentText()
+            model = None if model == "Auto (Melhor Disponível)" else model
+            self.chat_history.append("🤖 IA: Pensando...")
+            self.send_btn.setEnabled(False)
 
-                transcription_text = self.transcription_result.get('text', '')
-
-                selected_model = None
-                model_text = self.ollama_model_combo.currentText()
-                if model_text != "Auto (Melhor Disponível)":
-                    selected_model = model_text
-
-                self.chat_history.append("🤖 IA: Pensando...")
-                QApplication.processEvents()
-
-                if self.analyzer.ollama_available:
-                    try:
-                        response = self.analyzer.chat_with_ollama(transcription_text, question, selected_model)
-                        self._remove_last_chat_line()
-                        self.chat_history.append(f"🤖 IA: {response}")
-                    except Exception as e:
-                        self._remove_last_chat_line()
-                        self.chat_history.append(f"🤖 IA: Erro ao processar pergunta: {str(e)}")
-                        logger.error(f"Erro no chat Ollama: {e}")
-                else:
-                    self._remove_last_chat_line()
-                    self.chat_history.append("🤖 IA: Ollama não está disponível. Instale e configure o Ollama.")
-
+            def answer(response: str):
+                self._chat_worker = None
+                self.send_btn.setEnabled(True)
+                self._remove_last_chat_line()
+                self.chat_history.append(f"🤖 IA: {response}")
                 scrollbar = self.chat_history.verticalScrollBar()
                 scrollbar.setValue(scrollbar.maximum())
 
-            except Exception as e:
-                logger.error(f"Erro ao enviar mensagem: {e}")
+            worker = FunctionWorker(lambda w: self.analyzer.chat_with_ollama(
+                text, question, model, is_cancelled=w.is_cancelled
+            ))
+            worker.succeeded.connect(answer)
+            worker.failed.connect(lambda e: answer(f"Erro ao processar pergunta: {e}"))
+            self._chat_worker = worker
+            self.threads.start(worker)
 
         def _remove_last_chat_line(self):
             """Remove a última linha do chat (indicador de carregamento)"""
@@ -1614,36 +1626,14 @@ if PyQt6_available:
                 self.search_input.selectAll()
 
         def _on_search_text_changed(self, query: str):
-            """Busca texto quando query muda"""
-            try:
-                self.search_matches.clear()
-                self.current_search_index = -1
-
-                if not query:
-                    self.search_results_label.setText("0/0")
-                    return
-
-                text = self.result_text.toPlainText().lower()
-                query_lower = query.lower()
-
-                start = 0
-                while True:
-                    pos = text.find(query_lower, start)
-                    if pos == -1:
-                        break
-                    self.search_matches.append(pos)
-                    start = pos + 1
-
-                total = len(self.search_matches)
-                if total > 0:
-                    self.current_search_index = 0
-                    self._goto_match(0, len(query))
-                    self.search_results_label.setText(f"1/{total}")
-                else:
-                    self.search_results_label.setText("0/0")
-
-            except Exception as e:
-                logger.error(f"Erro na busca: {e}")
+            """Busca no que está na tela: linhas da tabela ou texto corrido"""
+            self.search_matches = self.transcript.find(query)
+            self.current_search_index = 0 if self.search_matches else -1
+            self.search_results_label.setText(
+                f"1/{len(self.search_matches)}" if self.search_matches else "0/0"
+            )
+            if self.search_matches:
+                self._goto_match(0, len(query))
 
         def _search_next(self):
             """Vai para próxima ocorrência"""
@@ -1666,12 +1656,7 @@ if PyQt6_available:
         def _goto_match(self, index: int, query_len: int):
             """Vai para uma ocorrência específica"""
             if 0 <= index < len(self.search_matches):
-                pos = self.search_matches[index]
-                cursor = self.result_text.textCursor()
-                cursor.setPosition(pos)
-                cursor.setPosition(pos + query_len, QTextCursor.MoveMode.KeepAnchor)
-                self.result_text.setTextCursor(cursor)
-                self.result_text.ensureCursorVisible()
+                self.transcript.go_to_match(self.search_matches[index], query_len)
 
         def _close_search(self):
             """Fecha widget de busca"""
@@ -1697,6 +1682,11 @@ if PyQt6_available:
                 QShortcut(QKeySequence("Escape"), self, self._close_search)
                 QShortcut(QKeySequence("F3"), self, self._search_next)
                 QShortcut(QKeySequence("Shift+F3"), self, self._search_prev)
+                if self.audio_player:
+                    # Teclas usuais de degravação: funcionam sem sair do texto
+                    QShortcut(QKeySequence("F7"), self, lambda: self.audio_player.skip(-5000))
+                    QShortcut(QKeySequence("F8"), self, self.audio_player.toggle_play)
+                    QShortcut(QKeySequence("F9"), self, lambda: self.audio_player.skip(5000))
                 logger.info("Atalhos de teclado configurados")
             except Exception as e:
                 logger.error(f"Erro ao configurar atalhos: {e}")
@@ -1717,13 +1707,18 @@ if PyQt6_available:
                     if model_index >= 0:
                         self.model_combo.setCurrentIndex(model_index)
 
+                    # "auto" no preset não desfaz o idioma escolhido pelo usuário
                     lang_index = self.lang_combo.findText(preset.language)
-                    if lang_index >= 0:
+                    if lang_index >= 0 and preset.language != "auto":
                         self.lang_combo.setCurrentIndex(lang_index)
+
+                    if preset.diarize is not None and self.diarization.available:
+                        self.diarization_check.setChecked(preset.diarize)
 
                     self._current_preset = preset
                     logger.info(f"Preset aplicado: {preset_name}")
-                    self.status_label.setText(f"Preset: {preset_name}")
+                    self.preset_combo.setToolTip(preset.description)
+                    self.status_label.setText(f"{preset_name}: {preset.description}")
 
             except Exception as e:
                 logger.error(f"Erro ao aplicar preset: {e}")
@@ -1749,57 +1744,97 @@ if PyQt6_available:
                 QMessageBox.warning(self, "Erro", f"Erro ao abrir histórico: {e}")
 
         def _load_from_history(self, record):
-            """Carrega transcrição do histórico"""
+            """Carrega transcrição do histórico, com tempos quando houver"""
+            if self.transcription_thread is not None:
+                self.status_label.setText("Aguarde o fim da transcrição em andamento")
+                return
             try:
-                self.result_text.setPlainText(record.text)
-                self.current_file = record.file_path
-                self.file_edit.setText(record.file_path)
-                self.status_label.setText(f"Carregado do histórico: {record.file_name}")
+                result = self.history.get_result(record.id) or {
+                    'text': record.text,
+                    'language': record.language,
+                    'model_used': record.model,
+                    'duration': record.duration_seconds,
+                    'source': {'file': record.file_path},
+                }
+                self._show_result(result, record_id=record.id)
+                self.current_file = self._result_file(result)
+                self.file_edit.setText(self.current_file)
+                if Path(self.current_file).is_file():
+                    self._load_audio_player(self.current_file)
+                    self.status_label.setText(f"Carregado do histórico: {record.file_name}")
+                else:
+                    self.status_label.setText(f"{self.i18n.t('audio_missing')} {self.current_file}")
                 logger.info(f"Transcrição carregada do histórico: {record.file_name}")
             except Exception as e:
                 logger.error(f"Erro ao carregar do histórico: {e}")
+                QMessageBox.critical(self, "Erro", f"Erro ao carregar do histórico: {e}")
 
-        def _save_to_history(self, result: dict):
-            """Salva transcrição no histórico"""
+        def _add_to_history(self, result: dict):
+            """Salva transcrição no histórico. Retorna o id do registro, ou None."""
+            if not self.history or not result.get('text'):
+                return None
+            language = result.get('language') or ''
+            if result.get('translated_to'):
+                language += f"→{result['translated_to']}"
             try:
-                if not self.history or not self.current_file:
-                    return
-
-                self.history.add(
-                    file_path=self.current_file,
-                    text=result.get('text', ''),
-                    language=result.get('language', ''),
-                    model=self.model_combo.currentText(),
+                return self.history.add(
+                    file_path=self._result_file(result),
+                    text=result['text'],
+                    language=language,
+                    model=result.get('model_used', ''),
                     duration_seconds=result.get('duration', 0),
-                    processing_time=result.get('processing_time', 0)
+                    processing_time=result.get('processing_time', 0),
+                    result=result,
                 )
             except Exception as e:
                 logger.error(f"Erro ao salvar no histórico: {e}")
+                self.status_message.setText("⚠️ Não foi possível salvar no histórico")
+                return None
+
+        def _flush_edits(self):
+            """Grava já o que estiver pendente. Chamado antes de trocar ou fechar a transcrição."""
+            self.transcript.commit_editor()
+            if self._save_timer.isActive():
+                self._save_timer.stop()
+                self._save_edits()
+
+        def _save_edits(self):
+            """Grava as correções no registro atual do histórico"""
+            if not self.history or self._history_id is None or not self.transcription_result:
+                return
+            try:
+                saved = self.history.update(self._history_id, self.transcription_result)
+            except Exception as e:
+                logger.error(f"Erro ao salvar correções: {e}")
+                saved = False
+            self.status_message.setText(
+                "Correções salvas no histórico" if saved
+                else "⚠️ Correções não salvas no histórico. Use Exportar para guardá-las."
+            )
 
         # ================================
         # SETTINGS ACTIONS
         # ================================
 
-        def _on_gpu_device_changed(self, index: int):
-            """Altera a GPU utilizada para transcrição"""
-            try:
-                gpu_list = self.hardware.info.get('gpu_info', [])
-                if index == 0:
-                    # Auto: usar a melhor GPU
-                    if gpu_list:
-                        best = max(gpu_list, key=lambda x: x['performance_score'])
-                        device_index = best['id']
-                    else:
-                        device_index = 0
-                else:
-                    device_index = index - 1  # -1 porque index 0 é "Auto"
+        def _on_device_changed(self, device: str):
+            """Escolhe onde transcrever. Vale para a próxima transcrição."""
+            self.hardware.optimizations['device'] = self._auto_device if device == "auto" else device
+            self.status_message.setText(f"Dispositivo: {self.hardware.optimizations['device'].upper()}")
 
-                self.hardware.optimizations['device_index'] = device_index
-                gpu_name = gpu_list[device_index]['name'] if device_index < len(gpu_list) else "?"
-                self.status_message.setText(f"GPU selecionada: {gpu_name}")
-                logger.info(f"GPU alterada para device_index={device_index} ({gpu_name})")
-            except Exception as e:
-                logger.error(f"Erro ao alterar GPU: {e}")
+        def _on_workers_changed(self, workers: int):
+            """Altera o número de workers. Vale para a próxima transcrição."""
+            self.hardware.optimizations['num_workers'] = workers
+
+        def _on_gpu_device_changed(self, _index: int):
+            """Altera a GPU utilizada para transcrição"""
+            gpu_list = self.hardware.info.get('gpu_info', [])
+            device_index = self.gpu_device_combo.currentData()
+            if device_index == -1:
+                device_index = max(gpu_list, key=lambda x: x['performance_score'])['id']
+            self.hardware.optimizations['device_index'] = device_index
+            gpu_name = next((g['name'] for g in gpu_list if g['id'] == device_index), "?")
+            self.status_message.setText(f"GPU selecionada: {gpu_name}")
+            logger.info(f"GPU alterada para device_index={device_index} ({gpu_name})")
 
         def _update_vram_usage(self, value):
             """Atualiza o uso de VRAM em tempo real"""
@@ -1824,7 +1859,7 @@ if PyQt6_available:
         def _clear_model_cache(self):
             """Limpa cache de modelos"""
             try:
-                self.engine.model_cache.clear()
+                self.engine.clear_models()
                 self.status_message.setText("Cache de modelos limpo")
                 logger.info("Cache de modelos limpo")
             except Exception as e:
@@ -1840,79 +1875,86 @@ if PyQt6_available:
             except Exception as e:
                 logger.error(f"Erro ao limpar cache GPU: {e}")
 
+        def _confirm_translation(self) -> bool:
+            """Avisa que o texto sai do computador"""
+            if self.user_settings.get_translation_accepted():
+                return True
+            box = QMessageBox(
+                QMessageBox.Icon.Warning, self.i18n.t("warning"), self.i18n.t("translate_privacy"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self
+            )
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            box.setCheckBox(QCheckBox(self.i18n.t("dont_ask_again")))
+            accepted = box.exec() == QMessageBox.StandardButton.Yes
+            if accepted and box.checkBox().isChecked():
+                self.user_settings.set_translation_accepted(True)
+            return accepted
+
         def _translate_transcription(self):
-            """Traduz a transcrição para outro idioma"""
+            """Traduz frase por frase, mantendo tempos e oradores"""
             if not self.translator or not self.translator.available:
                 QMessageBox.warning(self, "Aviso", "Módulo de tradução não disponível!")
                 return
-
-            if not self.transcription_result or not self.transcription_result.get('text'):
+            result = self.transcription_result
+            if not result or not result.get('text'):
                 QMessageBox.warning(self, "Aviso", "Nenhuma transcrição para traduzir!")
                 return
+            if not self._confirm_translation():
+                return
 
-            # Diálogo para selecionar idioma de destino
-            from PyQt6.QtWidgets import QInputDialog
-
-            languages = list(SUPPORTED_LANGUAGES.keys())
             language_names = [f"{code} - {name}" for code, name in SUPPORTED_LANGUAGES.items()]
-
             selected, ok = QInputDialog.getItem(
-                self,
-                "Traduzir Transcrição",
-                "Selecione o idioma de destino:",
-                language_names,
-                0,
-                False
+                self, "Traduzir Transcrição", "Selecione o idioma de destino:", language_names, 0, False
             )
+            if not ok or not selected:
+                return
+            target_lang = selected.split(' - ')[0]
 
-            if ok and selected:
-                target_lang = selected.split(' - ')[0]
+            progress = QProgressDialog("Traduzindo...", "Cancelar", 0, 0, self)
+            progress.setWindowModality(Qt.WindowModality.WindowModal)
+            progress.setMinimumDuration(0)
 
-                progress = QProgressDialog("Traduzindo...", "Cancelar", 0, 0, self)
-                progress.setWindowModality(Qt.WindowModality.WindowModal)
-                progress.show()
-                QApplication.processEvents()
+            def translate(worker):
+                def on_progress(done, total):
+                    if worker.is_cancelled():
+                        raise TranscriptionCancelled()
+                    worker.status.emit(f"Traduzindo... {done} de {total} frases")
+                return self.translator.translate_result(result, target_lang, on_progress)
 
-                try:
-                    translated_text = self.translator.translate_text(
-                        self.transcription_result['text'],
-                        source_lang=self.transcription_result.get('language', 'auto'),
-                        target_lang=target_lang
-                    )
+            def finished(translated):
+                progress.canceled.disconnect()
+                progress.close()
+                # A tradução é um registro próprio: o original continua no histórico
+                self._show_result(translated, record_id=self._add_to_history(translated))
+                name = SUPPORTED_LANGUAGES.get(target_lang, target_lang)
+                self.status_message.setText(f"Traduzido para {name}. O original está no histórico.")
 
-                    if translated_text:
-                        self.result_text.setPlainText(translated_text)
-                        self.status_message.setText(f"Traduzido para {SUPPORTED_LANGUAGES.get(target_lang, target_lang)}")
-                        logger.info(f"Transcrição traduzida para {target_lang}")
-                    else:
-                        QMessageBox.warning(self, "Erro", "Falha na tradução!")
+            def failed(error):
+                progress.canceled.disconnect()
+                progress.close()
+                QMessageBox.critical(self, "Erro", f"Erro na tradução: {error}")
 
-                except Exception as e:
-                    logger.error(f"Erro na tradução: {e}")
-                    QMessageBox.critical(self, "Erro", f"Erro na tradução: {e}")
-                finally:
-                    progress.close()
+            worker = FunctionWorker(translate)
+            worker.status.connect(progress.setLabelText)
+            worker.succeeded.connect(finished)
+            worker.failed.connect(failed)
+            progress.canceled.connect(worker.cancel)
+            progress.show()
+            self.threads.start(worker)
 
         def _toggle_theme(self):
             """Alterna entre tema claro e escuro"""
-            if not self.theme_manager:
-                return
+            if self.theme_manager:
+                self._apply_theme('light' if self.current_theme == 'dark' else 'dark')
+                self.status_message.setText(f"Tema alterado para {self.current_theme}")
+                logger.info(f"Tema alterado para {self.current_theme}")
 
-            new_theme = self.theme_manager.toggle_theme()
-            self.current_theme = new_theme
-
-            # Aplicar novo stylesheet
-            stylesheet = self.theme_manager.get_stylesheet(new_theme)
-            self.setStyleSheet(stylesheet)
-
-            # Atualizar texto do botão
-            if new_theme == 'dark':
-                self.theme_btn.setText("☀️ Tema Claro")
-            else:
-                self.theme_btn.setText("🌙 Tema Escuro")
-
-            self.status_message.setText(f"Tema alterado para {new_theme}")
-            logger.info(f"Tema alterado para {new_theme}")
+        def _apply_theme(self, theme: str):
+            """Aplica o tema na janela e no botão"""
+            self.theme_manager.set_theme(theme)
+            self.current_theme = theme
+            self.setStyleSheet(self.theme_manager.get_stylesheet(theme))
+            self.theme_btn.setText(self.i18n.t("theme_light" if theme == 'dark' else "theme_dark"))
 
         # ================================
         # TRANSCRIPTION QUEUE
@@ -1929,122 +1971,119 @@ if PyQt6_available:
                 self, "Adicionar à Fila", "",
                 f"Arquivos de Mídia ({formats});;Todos os arquivos (*.*)"
             )
-            for f in files:
-                if f not in self._transcription_queue:
-                    self._transcription_queue.append(f)
-                    self.queue_list.addItem(f"⏳ {Path(f).name}")
-            if files:
-                self.queue_btn.setText(f"📋 Fila ({len(self._transcription_queue)})")
+            known = {item['path'] for item in self._queue_items}
+            self._queue_items += [
+                {'path': f, 'icon': '⏳', 'error': '', 'record_id': None} for f in files if f not in known
+            ]
+            self._queue_refresh()
+
+        def _queue_refresh(self):
+            """Redesenha a lista a partir do estado de cada item"""
+            self.queue_list.clear()
+            for item in self._queue_items:
+                self.queue_list.addItem(f"{item['icon']} {Path(item['path']).name}")
+                self.queue_list.item(self.queue_list.count() - 1).setToolTip(item['error'] or item['path'])
+            count = len(self._queue_items)
+            self.queue_btn.setText(f"📋 Fila ({count})" if count else "📋 Fila")
 
         def _queue_clear(self):
             """Limpa a fila"""
-            self._transcription_queue.clear()
-            self._queue_index = -1
-            self.queue_list.clear()
-            self.queue_btn.setText("📋 Fila")
+            self._queue_items.clear()
+            self._queue_refresh()
 
         def _queue_start(self):
-            """Inicia processamento sequencial da fila"""
-            if not self._transcription_queue:
-                QMessageBox.warning(self, "Aviso", "A fila está vazia!")
+            """Processa, um por vez, os itens que ainda não foram transcritos"""
+            if self.transcription_thread is not None or self._queue_current is not None:
                 return
-
-            self._queue_index = 0
-            self.queue_start_btn.setEnabled(False)
+            for item in self._queue_items:
+                if item['icon'] == '❌':  # nova tentativa
+                    item.update(icon='⏳', error='')
+            if not any(item['icon'] == '⏳' for item in self._queue_items):
+                QMessageBox.warning(self, "Aviso", "Não há arquivos pendentes na fila!")
+                return
             self.queue_add_btn.setEnabled(False)
+            self.queue_clear_btn.setEnabled(False)
             self._queue_process_next()
 
         def _queue_process_next(self):
-            """Processa o próximo item da fila"""
-            if self._queue_index >= len(self._transcription_queue):
-                # Fila concluída
-                self.queue_start_btn.setEnabled(True)
-                self.queue_add_btn.setEnabled(True)
-                self.status_label.setText(f"Fila concluída: {len(self._transcription_queue)} arquivos")
-                QMessageBox.information(self, "Fila Concluída",
-                    f"Todos os {len(self._transcription_queue)} arquivos foram transcritos!")
+            """Processa o próximo item pendente, ou encerra a fila"""
+            item = next((i for i in self._queue_items if i['icon'] == '⏳'), None)
+            if item is None:
+                self._queue_finish()
                 return
 
-            file_path = self._transcription_queue[self._queue_index]
-
-            # Atualizar UI da fila
-            for i in range(self.queue_list.count()):
-                item = self.queue_list.item(i)
-                if i < self._queue_index:
-                    item.setText(f"✅ {Path(self._transcription_queue[i]).name}")
-                elif i == self._queue_index:
-                    item.setText(f"🔄 {Path(file_path).name}")
-                else:
-                    item.setText(f"⏳ {Path(self._transcription_queue[i]).name}")
-
-            # Selecionar arquivo e iniciar transcrição
-            self.current_file = file_path
-            self.file_edit.setText(file_path)
-            self._load_audio_player(file_path)
-            self.status_label.setText(f"Fila [{self._queue_index + 1}/{len(self._transcription_queue)}]: {Path(file_path).name}")
-
-            # Usar a lógica existente de transcrição
-            self._is_cancelled = False
-            enable_diarization = (
-                self.diarization_check.isChecked() and
-                self.diarization.available
+            item['icon'] = '🔄'
+            self._queue_current = item
+            self._queue_refresh()
+            self.current_file = item['path']
+            self.file_edit.setText(item['path'])
+            self._run_transcription(
+                item['path'],
+                on_completed=self._queue_on_finished,
+                on_error=self._queue_on_error,
+                on_cancelled=self._queue_on_cancelled,
             )
-
-            self.transcription_thread = TranscriptionThread(
-                file_path,
-                self.model_combo.currentText(),
-                self.lang_combo.currentText(),
-                self.engine,
-                self.diarization,
-                enable_diarization
-            )
-
-            self.transcription_thread.progress.connect(self._update_progress)
-            self.transcription_thread.finished.connect(self._queue_on_finished)
-            self.transcription_thread.error.connect(self._queue_on_error)
-            self.transcription_thread.status.connect(self._update_status)
-            self.transcription_thread.model_loading.connect(self._on_model_loading)
-
-            self.transcribe_btn.setEnabled(False)
-            self.transcribe_btn.setText("🔄 Transcrevendo...")
-            self.cancel_btn.setEnabled(True)
-
-            self.transcription_thread.start()
 
         def _queue_on_finished(self, result):
-            """Callback quando um item da fila termina"""
-            if self._is_cancelled:
-                return
+            """Guarda o resultado e segue, sem abrir diálogos que parariam a fila"""
+            item = self._queue_current
+            self._restore_transcription_ui()
+            item['record_id'] = self._add_to_history(result)
+            item['error'] = result.get('diarization_error', '')
+            self._show_result(result, record_id=item['record_id'])
 
-            # Processar resultado normalmente
-            self._transcription_finished(result)
+            def advance(subtitle_error: str = "", cancelled: bool = False):
+                item['error'] = "\n".join(filter(None, [item['error'], subtitle_error]))
+                item['icon'] = '⚠️' if item['error'] else '✅'
+                if cancelled:
+                    self._queue_finish(cancelled=True)
+                else:
+                    self._queue_process_next()
 
-            # Atualizar item da fila
-            if 0 <= self._queue_index < self.queue_list.count():
-                self.queue_list.item(self._queue_index).setText(
-                    f"✅ {Path(self._transcription_queue[self._queue_index]).name}")
-
-            # Próximo da fila
-            self._queue_index += 1
-            self._queue_process_next()
+            if self._wants_subtitle(result):
+                self.transcribe_btn.setEnabled(False)
+                self.queue_start_btn.setEnabled(False)
+                self._embed_subtitle(result, on_done=advance)
+            else:
+                advance()
 
         def _queue_on_error(self, error_msg):
-            """Callback quando um item da fila falha"""
-            if self._is_cancelled:
-                return
-
-            logger.error(f"Erro na fila [{self._queue_index}]: {error_msg}")
-
-            # Marcar como erro
-            if 0 <= self._queue_index < self.queue_list.count():
-                self.queue_list.item(self._queue_index).setText(
-                    f"❌ {Path(self._transcription_queue[self._queue_index]).name}")
-
+            """Marca a falha e continua com o próximo"""
+            self._queue_current.update(icon='❌', error=error_msg)
             self._restore_transcription_ui()
-
-            # Continuar com próximo da fila
-            self._queue_index += 1
             self._queue_process_next()
+
+        def _queue_on_cancelled(self):
+            """Para a fila. O item interrompido volta a ficar pendente."""
+            self._queue_current['icon'] = '⏳'
+            self._transcription_cancelled()
+            self._queue_finish(cancelled=True)
+
+        def _queue_finish(self, cancelled: bool = False):
+            """Libera a tela e mostra um único resumo"""
+            self._queue_current = None
+            self._restore_transcription_ui()
+            self._restore_previous_result()
+            self.queue_add_btn.setEnabled(True)
+            self.queue_clear_btn.setEnabled(True)
+            self._queue_refresh()
+
+            done = sum(item['icon'] in ('✅', '⚠️') for item in self._queue_items)
+            title = "Fila Cancelada" if cancelled else "Fila Concluída"
+            lines = [f"{done} de {len(self._queue_items)} arquivos transcritos e salvos no histórico."]
+            lines += [
+                f"{item['icon']} {Path(item['path']).name}: {item['error']}"
+                for item in self._queue_items if item['error']
+            ]
+            self.status_label.setText(f"{title}: {lines[0]}")
+            QMessageBox.information(self, title, "\n".join(lines))
+
+        def _queue_open_item(self, list_item):
+            """Abre a transcrição de um item concluído"""
+            record_id = self._queue_items[self.queue_list.row(list_item)]['record_id']
+            record = self.history.get(record_id) if self.history and record_id is not None else None
+            if record:
+                self._load_from_history(record)
 
         def _check_for_updates(self):
             """Verifica se há atualizações disponíveis (em thread separada)"""
@@ -2055,22 +2094,43 @@ if PyQt6_available:
 
             self._update_checker = UpdateChecker()
             self._update_checker.update_found.connect(_on_update_found)
-            self._update_checker.start()
+            self.threads.start(self._update_checker)
 
         def _load_audio_player(self, file_path: str):
             """Carrega arquivo no player de áudio e waveform"""
+            if file_path == self._player_file:
+                return
+            self._player_file = file_path
             if self.audio_player:
+                self.audio_player.on_position_changed_callback = self._sync_position
                 self.audio_player.load_file(file_path)
-                # Sincronizar waveform com posição do player
-                if self.waveform:
-                    self.audio_player.on_position_changed_callback = self._sync_waveform_position
             if self.waveform:
                 self.waveform.load_file(file_path)
 
-        def _sync_waveform_position(self, seconds: float):
-            """Sincroniza posição do waveform com o player"""
+        def _sync_position(self, seconds: float):
+            """Acompanha a reprodução na forma de onda e na transcrição"""
             if self.waveform:
                 self.waveform.set_position(seconds)
+            if self._player_file == self._result_file(self.transcription_result):
+                self.transcript.highlight_time(seconds)
+
+        def _seek_in_result(self, seconds: float):
+            """Leva o player ao trecho clicado, abrindo o áudio desta transcrição se for outro"""
+            source = self._result_file(self.transcription_result)
+            if not self.audio_player or not source:
+                return
+            if source != self._player_file:
+                if not Path(source).is_file():
+                    self.status_message.setText(f"{self.i18n.t('audio_missing')} {source}")
+                    return
+                self._load_audio_player(source)
+            self.audio_player.seek_to_time(seconds)
+
+        def _play_excerpt(self, start: float, end: float):
+            """Toca só o trecho citado na análise"""
+            self._seek_in_result(start)
+            if self.audio_player and self._player_file == self._result_file(self.transcription_result):
+                self.audio_player.play_range(start, end)
 
         def _on_waveform_clicked(self, seconds: float):
             """Quando o usuário clica no waveform, pula para a posição"""
@@ -2086,6 +2146,13 @@ if PyQt6_available:
             try:
                 s = self.user_settings
 
+                # Preset primeiro: ele troca o modelo e o idioma, que vêm a seguir
+                if self.preset_manager:
+                    preset_idx = self.preset_combo.findText(s.get_preset())
+                    if preset_idx >= 0:
+                        self.preset_combo.setCurrentIndex(preset_idx)
+                    self._current_preset = self.preset_manager.get_by_name(self.preset_combo.currentText())
+
                 # Modelo
                 model_idx = self.model_combo.findText(s.get_model())
                 if model_idx >= 0:
@@ -2096,11 +2163,21 @@ if PyQt6_available:
                 if lang_idx >= 0:
                     self.lang_combo.setCurrentIndex(lang_idx)
 
-                # Preset
-                if self.preset_manager:
-                    preset_idx = self.preset_combo.findText(s.get_preset())
-                    if preset_idx >= 0:
-                        self.preset_combo.setCurrentIndex(preset_idx)
+                self.hotwords_edit.setText(s.get_hotwords())
+                self.transcript.interval_spin.setValue(s.get_interval())
+                self.transcript.set_mode(s.get_view_mode())
+                self.subtitle_mode_combo.setCurrentIndex(0 if s.get_burn_subtitles() else 1)
+
+                # Hardware
+                self.device_combo.setCurrentText(s.get_gpu_device())
+                if s.get_workers():
+                    self.workers_spin.setValue(s.get_workers())
+                if hasattr(self, 'gpu_device_combo'):
+                    self.gpu_device_combo.setCurrentIndex(
+                        max(0, self.gpu_device_combo.findData(s.get_gpu_index()))
+                    )
+                if hasattr(self, 'gpu_memory_slider') and s.has_vram_fraction():
+                    self.gpu_memory_slider.setValue(s.get_vram_fraction())
 
                 # Diarização
                 if self.diarization.available:
@@ -2111,13 +2188,8 @@ if PyQt6_available:
                     self.audio_player.volume_slider.setValue(s.get_volume())
 
                 # Tema
-                saved_theme = s.get_theme()
-                if saved_theme != self.current_theme and THEMES_AVAILABLE and self.theme_manager:
-                    self.theme_manager.set_theme(saved_theme)
-                    self.current_theme = saved_theme
-                    self.setStyleSheet(self.theme_manager.get_stylesheet(saved_theme))
-                    if hasattr(self, 'theme_btn'):
-                        self.theme_btn.setText("☀️ Tema Claro" if saved_theme == 'dark' else "🌙 Tema Escuro")
+                if THEMES_AVAILABLE and self.theme_manager:
+                    self._apply_theme('dark' if s.get_theme() == 'dark' else 'light')
 
                 # Geometria da janela
                 geometry = s.get_window_geometry()
@@ -2145,6 +2217,17 @@ if PyQt6_available:
                 s.set_preset(self.preset_combo.currentText())
                 s.set_diarization_enabled(self.diarization_check.isChecked())
                 s.set_theme(self.current_theme)
+                s.set_hotwords(self.hotwords_edit.text().strip())
+                s.set_interval(self.transcript.interval())
+                s.set_view_mode(self.transcript.mode())
+                s.set_burn_subtitles(self.subtitle_mode_combo.currentData())
+
+                s.set_gpu_device(self.device_combo.currentText())
+                s.set_workers(self.workers_spin.value())
+                if hasattr(self, 'gpu_device_combo'):
+                    s.set_gpu_index(self.gpu_device_combo.currentData())
+                if hasattr(self, 'gpu_memory_slider'):
+                    s.set_vram_fraction(self.gpu_memory_slider.value())
 
                 if self.audio_player:
                     s.set_volume(self.audio_player.volume_slider.value())
@@ -2169,26 +2252,31 @@ if PyQt6_available:
                 logger.warning(f"Erro ao salvar configurações: {e}")
 
         def closeEvent(self, event):
-            """Salva configurações ao fechar a janela, confirma se transcrição ativa"""
-            # Verificar se há transcrição em andamento
-            if hasattr(self, 'transcription_thread') and self.transcription_thread.isRunning():
+            """Salva correções e preferências; confirma se há trabalho em andamento"""
+            batch_running = BATCH_AVAILABLE and self.batch_widget.cancel_btn.isEnabled()
+            if self.transcription_thread is not None or self._subtitle_worker is not None or batch_running:
                 reply = QMessageBox.question(
                     self, self.i18n.t("confirm"),
-                    "Há uma transcrição em andamento.\nDeseja cancelar e sair?",
+                    "Há um processamento em andamento.\nDeseja cancelar e sair?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No
                 )
                 if reply == QMessageBox.StandardButton.No:
                     event.ignore()
                     return
-                # Cancelar transcrição
-                self.transcription_thread.cancel()
-                self.transcription_thread.wait(3000)
 
+            self._flush_edits()
             self._save_user_settings()
-            # Parar player se estiver tocando
             if self.audio_player:
                 self.audio_player.stop()
+                self.audio_player.player.setSource(QUrl())  # libera o arquivo
+            self.threads.stop_all()
+            if self.waveform:
+                self.waveform.threads.stop_all()
+            if BATCH_AVAILABLE:
+                self.batch_widget.threads.stop_all()
+            if STREAMING_AVAILABLE:
+                self.streaming_widget.cleanup()
             super().closeEvent(event)
 
     class UpdateChecker(QThread):

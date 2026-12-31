@@ -21,7 +21,6 @@ class TestAppConfig:
 
         assert config.app_name == "Speech Scribe Pro V3"
         assert config.version == "3.0.0"
-        assert config.default_model == "small"
 
     def test_supported_formats(self):
         """Testa formatos suportados"""
@@ -60,15 +59,6 @@ class TestSmartDependencyManager:
         result = dep_manager.check_dependency('nonexistent_package_xyz')
 
         assert result is False
-
-    def test_generate_requirements(self, dep_manager):
-        """Testa geração de requirements"""
-        requirements = dep_manager.generate_requirements()
-
-        assert 'faster-whisper' in requirements
-        assert 'torch' in requirements
-        assert 'PyQt6' in requirements
-
 
 class TestSmartAnalyzer:
     """Testes para SmartAnalyzer"""

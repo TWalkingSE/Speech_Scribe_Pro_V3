@@ -6,24 +6,30 @@
 Transcrição em tempo real de áudio do microfone
 """
 
-import queue
+import shutil
 import tempfile
 import wave
+from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from speech_scribe.core.config import LANGUAGES, WHISPER_MODELS
+from speech_scribe.core.i18n import get_i18n
+from speech_scribe.core.transcription import TranscriptionOptions
+from speech_scribe.gui.threads import ThreadKeeper, TranscriptionThread
+from speech_scribe.gui.timed_transcript import TimedTranscriptWidget
 from speech_scribe.utils.logger import logger
 
 # Verificar disponibilidade de pyaudio
@@ -49,19 +55,22 @@ class AudioRecorder(QThread):
         self.chunk_size = 1024
         self.format = pyaudio.paInt16 if PYAUDIO_AVAILABLE else None
 
-        self._is_recording = False
-        self._audio_queue = queue.Queue()
+        self._is_recording = True
         self.output_path = None
 
     def run(self):
-        """Grava áudio do microfone"""
+        """Grava áudio do microfone direto no arquivo, para não perder nada em caso de falha"""
         if not PYAUDIO_AVAILABLE:
             self.error.emit("PyAudio não está disponível")
             return
 
-        try:
-            p = pyaudio.PyAudio()
+        folder = Path(tempfile.mkdtemp(prefix='speech_scribe_rec_'))
+        path = folder / f"gravacao_{datetime.now().strftime('%Y%m%d_%H%M%S')}.wav"
+        p = pyaudio.PyAudio()
+        stream = None
+        recorded, failures, problem = 0, 0, "Nenhum áudio gravado"
 
+        try:
             stream = p.open(
                 format=self.format,
                 channels=self.channels,
@@ -70,40 +79,42 @@ class AudioRecorder(QThread):
                 input_device_index=self.device_index,
                 frames_per_buffer=self.chunk_size
             )
-
-            frames = []
-            self._is_recording = True
-
             logger.info("Gravação iniciada")
 
-            while self._is_recording:
-                try:
-                    data = stream.read(self.chunk_size, exception_on_overflow=False)
-                    frames.append(data)
+            with wave.open(str(path), 'wb') as wf:
+                wf.setnchannels(self.channels)
+                wf.setsampwidth(p.get_sample_size(self.format))
+                wf.setframerate(self.sample_rate)
 
-                    # Calcular nível de áudio
-                    level = self._calculate_level(data)
-                    self.level_changed.emit(level)
-
-                except Exception as e:
-                    logger.warning(f"Erro ao ler áudio: {e}")
-
-            stream.stop_stream()
-            stream.close()
-
-            # Salvar arquivo ANTES de terminar PyAudio
-            if frames:
-                self.output_path = self._save_audio(frames, p)
-                p.terminate()
-                self.recording_stopped.emit(self.output_path)
-                logger.info(f"Gravação salva: {self.output_path}")
-            else:
-                p.terminate()
-                self.error.emit("Nenhum áudio gravado")
-
+                while self._is_recording:
+                    try:
+                        data = stream.read(self.chunk_size, exception_on_overflow=False)
+                    except OSError as e:
+                        logger.warning(f"Erro ao ler áudio: {e}")
+                        failures += 1
+                        if failures >= 10:  # microfone desconectado
+                            break
+                        self.msleep(50)
+                        continue
+                    failures = 0
+                    wf.writeframes(data)
+                    recorded += len(data)
+                    self.level_changed.emit(self._calculate_level(data))
         except Exception as e:
             logger.error(f"Erro na gravação: {e}")
-            self.error.emit(str(e))
+            problem = str(e)
+        finally:
+            if stream is not None:
+                stream.close()
+            p.terminate()
+
+        if recorded:
+            self.output_path = str(path)
+            logger.info(f"Gravação salva: {self.output_path}")
+            self.recording_stopped.emit(self.output_path)
+        else:
+            shutil.rmtree(folder, ignore_errors=True)
+            self.error.emit(problem)
 
     def stop_recording(self):
         """Para gravação"""
@@ -128,82 +139,20 @@ class AudioRecorder(QThread):
         except Exception:
             return 0
 
-    def _save_audio(self, frames: list, p) -> str:
-        """Salva áudio em arquivo temporário"""
-        temp_file = tempfile.NamedTemporaryFile(
-            suffix='.wav',
-            delete=False,
-            prefix='speech_scribe_rec_'
-        )
-
-        with wave.open(temp_file.name, 'wb') as wf:
-            wf.setnchannels(self.channels)
-            wf.setsampwidth(p.get_sample_size(self.format))
-            wf.setframerate(self.sample_rate)
-            wf.writeframes(b''.join(frames))
-
-        return temp_file.name
-
-
-class MicTranscriptionWorker(QThread):
-    """Thread para transcrever áudio gravado do microfone sem bloquear a GUI"""
-    transcription_done = pyqtSignal(str)   # Texto transcrito
-    error = pyqtSignal(str)
-
-    def __init__(self, engine, audio_path: str, model: str = "base", language: str = "auto"):
-        super().__init__()
-        self.engine = engine
-        self.audio_path = audio_path
-        self.model = model
-        self.language = language
-
-    def run(self):
-        """Executa transcrição em thread separada"""
-        try:
-            model = self.engine.load_model(self.model)
-            if not model:
-                self.error.emit("Falha ao carregar modelo")
-                return
-
-            transcribe_kwargs = {
-                'language': None if self.language == "auto" else self.language,
-                'vad_filter': True,
-                'word_timestamps': True,
-                'beam_size': self.engine.hardware.optimizations['beam_size'],
-                'best_of': self.engine.hardware.optimizations['best_of'],
-                'condition_on_previous_text': False,
-            }
-
-            segments, info = model.transcribe(self.audio_path, **transcribe_kwargs)
-            segments_list = list(segments)
-            full_text = ' '.join([seg.text for seg in segments_list]).strip()
-
-            if full_text:
-                self.transcription_done.emit(full_text)
-            else:
-                self.error.emit("Nenhum texto detectado no áudio")
-
-        except Exception as e:
-            logger.error(f"Erro na transcrição do microfone: {e}")
-            self.error.emit(str(e))
-        finally:
-            # Limpar arquivo temporário
-            try:
-                Path(self.audio_path).unlink()
-            except Exception:
-                pass
-
 
 class StreamingWidget(QWidget):
     """Widget para transcrição de microfone em tempo real"""
 
-    transcription_ready = pyqtSignal(str)  # Emitido quando transcrição está pronta
+    transcription_ready = pyqtSignal(dict)  # Resultado completo, com tempos
 
     def __init__(self, engine, parent=None):
         super().__init__(parent)
         self.engine = engine
         self.recorder = None
         self.is_recording = False
+        self.audio_path = None
+        self._recordings = []  # já transcritas: apagadas ao fechar o programa
+        self.threads = ThreadKeeper()
 
         self._init_ui()
 
@@ -228,13 +177,13 @@ class StreamingWidget(QWidget):
 
         config_layout.addWidget(QLabel("Modelo:"))
         self.model_combo = QComboBox()
-        self.model_combo.addItems(["base", "small", "medium", "large-v2", "large-v3"])
+        self.model_combo.addItems(WHISPER_MODELS)
         self.model_combo.setCurrentText("base")  # Modelo rápido para tempo real
         config_layout.addWidget(self.model_combo)
 
         config_layout.addWidget(QLabel("Idioma:"))
         self.language_combo = QComboBox()
-        self.language_combo.addItems(["auto", "pt", "en", "es", "fr", "de"])
+        self.language_combo.addItems(LANGUAGES)
         config_layout.addWidget(self.language_combo)
 
         config_layout.addStretch()
@@ -300,19 +249,22 @@ class StreamingWidget(QWidget):
         result_group = QGroupBox("📝 Transcrição")
         result_layout = QVBoxLayout(result_group)
 
-        self.result_text = QTextEdit()
-        self.result_text.setPlaceholderText("O texto transcrito aparecerá aqui...")
-        self.result_text.setMinimumHeight(150)
-        result_layout.addWidget(self.result_text)
+        self.transcript = TimedTranscriptWidget()
+        self.transcript.follow_check.hide()  # não há player nesta aba
+        result_layout.addWidget(self.transcript)
 
         # Botões de ação
         action_layout = QHBoxLayout()
         self.copy_btn = QPushButton("📋 Copiar")
         self.use_btn = QPushButton("✅ Usar Transcrição")
+        self.save_audio_btn = QPushButton(get_i18n().t("save_recording"))
+        self.save_audio_btn.setToolTip(get_i18n().t("save_recording_tip"))
+        self.save_audio_btn.setEnabled(False)
         self.clear_btn = QPushButton("🗑️ Limpar")
 
         action_layout.addWidget(self.copy_btn)
         action_layout.addWidget(self.use_btn)
+        action_layout.addWidget(self.save_audio_btn)
         action_layout.addWidget(self.clear_btn)
         action_layout.addStretch()
 
@@ -350,6 +302,7 @@ class StreamingWidget(QWidget):
         self.stop_btn.clicked.connect(self._stop_recording)
         self.copy_btn.clicked.connect(self._copy_text)
         self.use_btn.clicked.connect(self._use_transcription)
+        self.save_audio_btn.clicked.connect(self._save_audio)
         self.clear_btn.clicked.connect(self._clear_text)
 
     def _toggle_recording(self):
@@ -368,7 +321,7 @@ class StreamingWidget(QWidget):
         self.recorder.recording_stopped.connect(self._on_recording_stopped)
         self.recorder.error.connect(self._on_error)
 
-        self.recorder.start()
+        self.threads.start(self.recorder)
 
         self.is_recording = True
         self.record_btn.setText("🔴 Gravando...")
@@ -394,22 +347,43 @@ class StreamingWidget(QWidget):
         self.status_label.setText("Transcrevendo áudio...")
         self.level_bar.setValue(0)
 
-        # Transcrever áudio em thread separada para não bloquear a GUI
-        self._transcription_worker = MicTranscriptionWorker(
-            self.engine,
-            audio_path,
-            self.model_combo.currentText(),
-            self.language_combo.currentText()
-        )
-        self._transcription_worker.transcription_done.connect(self._on_transcription_done)
-        self._transcription_worker.error.connect(self._on_error)
-        self._transcription_worker.start()
+        self.audio_path = audio_path
+        self.is_recording = False
+        self.record_btn.setText("🔴 Iniciar Gravação")
+        self.record_btn.setEnabled(False)
+        self.stop_btn.setEnabled(False)
+        self.save_audio_btn.setEnabled(True)
+        self.transcript.begin_live()
 
-    def _on_transcription_done(self, text: str):
+        thread = TranscriptionThread(
+            audio_path,
+            TranscriptionOptions(
+                model=self.model_combo.currentText(),
+                language=self.language_combo.currentText(),
+            ),
+            self.engine,
+        )
+        thread.status.connect(self.status_label.setText)
+        thread.segment_ready.connect(self.transcript.append_live)
+        thread.completed.connect(self._on_transcription_done)
+        thread.error.connect(self._on_transcription_failed)
+        self.threads.start(thread)
+
+    def _on_transcription_done(self, result: dict):
         """Callback quando transcrição do microfone termina com sucesso"""
-        self.result_text.setPlainText(text)
-        self.status_label.setText("Transcrição concluída!")
+        self._recordings.append(self.audio_path)
+        self.record_btn.setEnabled(PYAUDIO_AVAILABLE)
+        self.transcript.set_result(result)
+        self.status_label.setText(
+            "Transcrição concluída!" if result.get('text') else "Nenhuma fala detectada no áudio"
+        )
         logger.info("Transcrição de microfone concluída")
+
+    def _on_transcription_failed(self, error: str):
+        """A gravação não pode ser refeita: em caso de falha, o arquivo é mantido"""
+        self.record_btn.setEnabled(PYAUDIO_AVAILABLE)
+        self.transcript.clear()
+        self._on_error(f"{error}\n{get_i18n().t('recording_kept')} {self.audio_path}")
 
     def _on_error(self, error: str):
         """Callback de erro"""
@@ -423,19 +397,48 @@ class StreamingWidget(QWidget):
     def _copy_text(self):
         """Copia texto para clipboard"""
         from PyQt6.QtWidgets import QApplication
-        text = self.result_text.toPlainText()
+        text = self.transcript.text()
         if text:
             QApplication.clipboard().setText(text)
             self.status_label.setText("Texto copiado!")
 
     def _clear_text(self):
         """Limpa texto da transcrição"""
-        self.result_text.clear()
+        self.transcript.clear()
         self.status_label.setText("Pronto para gravar")
 
     def _use_transcription(self):
-        """Emite sinal com transcrição para uso na aba principal"""
-        text = self.result_text.toPlainText()
-        if text:
-            self.transcription_ready.emit(text)
+        """Envia o resultado, com tempos, para a aba principal"""
+        result = self.transcript.result
+        if result and result.get('text'):
+            self.transcription_ready.emit(result)
             self.status_label.setText("Transcrição enviada para aba principal")
+
+    def _save_audio(self):
+        """Guarda a gravação em um lugar escolhido pelo usuário"""
+        target, _ = QFileDialog.getSaveFileName(
+            self, get_i18n().t("save_recording"), Path(self.audio_path).name, "WAV (*.wav)"
+        )
+        if not target:
+            return
+        try:
+            shutil.copyfile(self.audio_path, target)
+        except OSError as e:
+            self._on_error(str(e))
+            return
+        if self.transcript.result:
+            self.transcript.result.setdefault('source', {})['file'] = target
+        self.status_label.setText(f"Áudio salvo: {Path(target).name}")
+
+    def cleanup(self):
+        """Encerra a gravação e apaga os temporários já transcritos. Chamado ao fechar."""
+        if self.recorder:
+            self.recorder.stop_recording()
+        self.threads.stop_all()
+        for path in self._recordings:
+            try:
+                Path(path).unlink(missing_ok=True)
+                Path(path).parent.rmdir()  # pasta criada só para a gravação; falha se não estiver vazia
+            except OSError as e:
+                logger.warning(f"Gravação temporária não removida: {e}")
+        self._recordings.clear()

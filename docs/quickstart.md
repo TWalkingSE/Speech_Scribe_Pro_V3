@@ -128,6 +128,5 @@ python -m speech_scribe.cli analyze reuniao.txt --summary --keywords --topics -o
 ## Próximos Passos
 
 - [Referência da CLI](cli.md)
-- [Criar Plugins](plugins.md)
 - [Detecção de GPU](gpu_detection.md)
 - [Guia de Instalação](installation.md)

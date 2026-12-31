@@ -10,9 +10,6 @@ from typing import Optional, Tuple
 
 from speech_scribe.utils.logger import logger
 
-# URL do arquivo de versão remoto (configurável)
-DEFAULT_VERSION_URL = ""
-
 CURRENT_VERSION = "3.0.0"
 
 

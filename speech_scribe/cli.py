@@ -7,19 +7,32 @@ CLI completa para transcrição e análise sem interface gráfica
 """
 
 import argparse
-import asyncio
+import glob
 import json
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import List
+from typing import List, Optional, Tuple
 
-# Verificar se estamos em modo CLI
-CLI_MODE = True
+
+def _add_timing_arguments(parser: argparse.ArgumentParser):
+    """Opções de temporização, iguais em transcribe e batch"""
+    from speech_scribe.core.timed_text import DEFAULT_INTERVAL, MODE_SENTENCE, TIMED_MODES
+
+    parser.add_argument('--timestamps', action='store_true',
+                        help='Incluir o tempo de cada trecho (txt, docx e html)')
+    parser.add_argument('--timestamp-mode', choices=TIMED_MODES, default=MODE_SENTENCE,
+                        help=f'Como agrupar os tempos (padrão: {MODE_SENTENCE})')
+    parser.add_argument('--interval', type=int, default=DEFAULT_INTERVAL,
+                        help=f'Segundos por bloco em --timestamp-mode intervalo (padrão: {DEFAULT_INTERVAL})')
+    parser.add_argument('--vocabulary', default='',
+                        help='Nomes, siglas e termos do áudio, separados por vírgula')
 
 
 def create_parser() -> argparse.ArgumentParser:
     """Cria parser de argumentos"""
+    from speech_scribe.core.config import WHISPER_MODELS
+
     parser = argparse.ArgumentParser(
         prog='speech-scribe',
         description='🎙️ Speech Scribe Pro V3 - Transcrição de áudio/vídeo com IA',
@@ -34,6 +47,9 @@ Exemplos:
   
   # Transcrever múltiplos arquivos
   speech-scribe transcribe *.mp3 -o resultados/
+  
+  # Documento Word com o tempo de cada frase
+  speech-scribe transcribe audio.mp3 -f docx --timestamps
   
   # Analisar transcrição existente
   speech-scribe analyze transcricao.txt --sentiment --keywords
@@ -55,26 +71,28 @@ Exemplos:
                                                help='Transcrever arquivos de áudio/vídeo')
     transcribe_parser.add_argument('files', nargs='+', help='Arquivos para transcrever')
     transcribe_parser.add_argument('-m', '--model', default='small',
-                                    choices=['tiny', 'base', 'small', 'medium', 'large-v2', 'large-v3'],
+                                    choices=WHISPER_MODELS,
                                     help='Modelo Whisper (padrão: small)')
     transcribe_parser.add_argument('-l', '--language', default='auto',
                                     help='Idioma (auto, pt, en, es, etc.)')
     transcribe_parser.add_argument('-o', '--output', help='Diretório ou arquivo de saída')
     transcribe_parser.add_argument('-f', '--format', default='txt',
-                                    choices=['txt', 'json', 'srt', 'vtt'],
+                                    choices=['txt', 'json', 'srt', 'vtt', 'docx', 'html', 'csv'],
                                     help='Formato de saída (padrão: txt)')
     transcribe_parser.add_argument('--diarize', action='store_true',
                                     help='Habilitar diarização (separação de oradores)')
-    transcribe_parser.add_argument('--timestamps', action='store_true',
-                                    help='Incluir timestamps')
+    transcribe_parser.add_argument('--speakers', type=int,
+                                    help='Número de oradores, se conhecido (com --diarize)')
+    _add_timing_arguments(transcribe_parser)
     transcribe_parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'],
                                     default='auto', help='Dispositivo para processamento')
     transcribe_parser.add_argument('--embed-subtitle', action='store_true',
                                     help='Embutir legenda no vídeo (requer FFmpeg)')
-    transcribe_parser.add_argument('--burn-in', action='store_true', default=True,
-                                    help='Queimar legenda no vídeo (hardcoded, padrão: True)')
-    transcribe_parser.add_argument('--keep-srt', action='store_true', default=True,
-                                    help='Manter arquivo SRT após embutir (padrão: True)')
+    transcribe_parser.add_argument('--burn-in', action=argparse.BooleanOptionalAction, default=True,
+                                    help='Gravar a legenda na imagem. Com --no-burn-in, ela vira uma '
+                                         'faixa que o player liga e desliga')
+    transcribe_parser.add_argument('--keep-srt', action=argparse.BooleanOptionalAction, default=True,
+                                    help='Manter arquivo SRT após embutir')
 
     # === Comando: analyze ===
     analyze_parser = subparsers.add_parser('analyze', aliases=['a'],
@@ -99,6 +117,7 @@ Exemplos:
     batch_parser.add_argument('-o', '--output', help='Diretório de saída')
     batch_parser.add_argument('-w', '--workers', type=int, default=2,
                                help='Número de workers paralelos')
+    _add_timing_arguments(batch_parser)
     batch_parser.add_argument('--analyze', action='store_true',
                                help='Analisar após transcrever')
     batch_parser.add_argument('--embed-subtitle', action='store_true',
@@ -111,15 +130,6 @@ Exemplos:
     status_parser.add_argument('--dependencies', action='store_true', help='Verificar dependências')
     status_parser.add_argument('--ollama', action='store_true', help='Verificar status do Ollama')
     status_parser.add_argument('--all', action='store_true', help='Mostrar tudo')
-
-    # === Comando: config ===
-    config_parser = subparsers.add_parser('config', aliases=['c'],
-                                           help='Gerenciar configurações')
-    config_parser.add_argument('action', choices=['show', 'set', 'reset', 'export', 'import'],
-                                help='Ação a executar')
-    config_parser.add_argument('--key', help='Chave de configuração')
-    config_parser.add_argument('--value', help='Valor para definir')
-    config_parser.add_argument('--file', help='Arquivo para import/export')
 
     return parser
 
@@ -171,172 +181,184 @@ def print_info(text: str):
     print_colored(f"ℹ️  {text}", 'blue')
 
 
-def cmd_transcribe(args, output_json: bool = False):
-    """Comando de transcrição"""
+def _expand_files(patterns: List[str]) -> List[Path]:
+    """Expande curingas, que o terminal do Windows entrega sem expandir"""
+    files: List[Path] = []
+    for pattern in patterns:
+        # Um nome real pode conter colchetes: só trata como curinga se não existir
+        matches = [] if Path(pattern).exists() else sorted(glob.glob(pattern))
+        files += [Path(match) for match in matches] or [Path(pattern)]
+    return list(dict.fromkeys(files))
+
+
+def _output_file(output: Optional[str], source: Path, extension: str, several: bool, used: set) -> Path:
+    """
+    Decide onde gravar. É pasta se já existir como pasta, se terminar em barra ou se
+    houver vários arquivos; a pasta é criada quando necessário.
+    """
+    name = f"{source.stem}.{extension}"
+    if not output:
+        target = source.with_name(name)
+    elif several or output.endswith(('/', '\\')) or Path(output).is_dir():
+        Path(output).mkdir(parents=True, exist_ok=True)
+        target = Path(output) / name
+    else:
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
+        return Path(output)
+
+    # 'aula.mp3' e 'aula.wav' na mesma execução não podem gravar no mesmo arquivo
+    base, n = target, 2
+    while target in used:
+        target = base.with_name(f"{base.stem} ({n}){base.suffix}")
+        n += 1
+    used.add(target)
+    return target
+
+
+def _create_engine(device: str, output_json: bool):
     from speech_scribe.core.config import AppConfig
-    from speech_scribe.core.diarization import SpeakerDiarization
-    from speech_scribe.core.exceptions import TranscriptionProcessError
     from speech_scribe.core.hardware import ModernHardwareDetector
     from speech_scribe.core.transcription import IntelligentTranscriptionEngine
 
-    # Importar embutidor de legendas se necessário
-    embed_subtitle = getattr(args, 'embed_subtitle', False)
-    subtitle_embedder = None
-    if embed_subtitle:
-        try:
-            from speech_scribe.core.subtitle_embedder import (
-                check_ffmpeg,
-                embed_subtitle_from_transcription,
-                is_video_file,
-            )
-            if not check_ffmpeg():
-                print_error("FFmpeg não encontrado. Instale o FFmpeg para embutir legendas.")
-                embed_subtitle = False
-            else:
-                subtitle_embedder = embed_subtitle_from_transcription
-                if not output_json:
-                    print_info("Embutir legenda: ativado")
-        except ImportError:
-            print_error("Módulo de embutir legendas não disponível.")
-            embed_subtitle = False
+    hardware = ModernHardwareDetector()
+    if device == 'cuda' and not hardware.info['cuda_functional']:
+        if not output_json:
+            print_warning("CUDA solicitado, mas não está funcional. Usando CPU.")
+    elif device != 'auto':
+        hardware.optimizations['device'] = device
+    return IntelligentTranscriptionEngine(AppConfig(), hardware)
+
+
+def _transcribe_file(engine, path: Path, options, diarizer, output_json: bool) -> dict:
+    """Transcreve um arquivo, mostrando o andamento quando há um terminal"""
+    if not path.exists():
+        raise FileNotFoundError("Arquivo não encontrado")
+    show = not output_json and sys.stdout.isatty()
+    result = engine.transcribe(
+        str(path), options, diarizer=diarizer,
+        on_progress=(lambda value: print(f"\r   {value}%  ", end='', flush=True)) if show else (lambda value: None),
+    )
+    if show:
+        print('\r', end='')
+    if not result.get('text'):
+        raise ValueError("Nenhuma fala detectada no áudio")
+    if result.get('diarization_error') and not output_json:
+        print_warning(f"Oradores não identificados: {result['diarization_error']}")
+    return result
+
+
+def _embed_subtitle(path: Path, result: dict, burn_in: bool, keep_srt: bool, output_json: bool) -> Tuple[str, str]:
+    """Legenda o vídeo, se for um. Retorna (arquivo gerado, erro)."""
+    from speech_scribe.core.subtitle_embedder import embed_subtitle_from_transcription, is_video_file
+
+    if not is_video_file(str(path)):
+        return "", ""
+    if not output_json:
+        print_info(f"Embutindo legenda no vídeo: {path.name}")
+    outcome = embed_subtitle_from_transcription(str(path), result, burn_in=burn_in, keep_srt=keep_srt)
+    if not output_json:
+        if outcome.success:
+            print_success(f"Legenda embutida: {outcome.output_path}")
+        else:
+            print_error(f"Erro ao embutir legenda: {outcome.error}")
+    return (outcome.output_path, "") if outcome.success else ("", outcome.error or "erro desconhecido")
+
+
+def _can_embed(requested: bool, output_json: bool) -> bool:
+    if not requested:
+        return False
+    from speech_scribe.core.subtitle_embedder import check_ffmpeg
+    if check_ffmpeg():
+        return True
+    if not output_json:
+        print_error("FFmpeg não encontrado. Instale o FFmpeg para embutir legendas.")
+    return False
+
+
+def cmd_transcribe(args, output_json: bool = False) -> int:
+    """Comando de transcrição"""
+    from speech_scribe.core.diarization import SpeakerDiarization
+    from speech_scribe.core.exporters import get_export_manager
+    from speech_scribe.core.transcription import TranscriptionOptions
+
+    files = _expand_files(args.files)
+    several = len(files) > 1
+    if several and args.output and Path(args.output).suffix and not Path(args.output).is_dir():
+        raise ValueError(f"há {len(files)} arquivos e -o indica um só ({args.output}). Informe uma pasta.")
 
     if not output_json:
         print_header("🎙️ Transcrição de Áudio/Vídeo")
+    embed_subtitle = _can_embed(args.embed_subtitle, output_json)
+    engine = _create_engine(args.device, output_json)
 
-    # Inicializar componentes
-    config = AppConfig()
-    hardware = ModernHardwareDetector()
-
-    if args.device == 'cuda' and not hardware.info['cuda_functional']:
-        if not output_json:
-            print_warning("CUDA solicitado, mas não está funcional. Usando CPU.")
-    elif args.device != 'auto':
-        hardware.optimizations['device'] = args.device
-
-    engine = IntelligentTranscriptionEngine(config, hardware)
-    diarizer = SpeakerDiarization() if args.diarize else None
-
-    if args.diarize and diarizer and not diarizer.available and not output_json:
-        print_warning("Diarização solicitada, mas não está disponível no ambiente atual.")
+    diarizer = None
+    if args.diarize:
+        diarizer = SpeakerDiarization()
+        if not diarizer.available:
+            if not output_json:
+                print_warning(f"Diarização indisponível: {diarizer.unavailable_reason}")
+            diarizer = None
 
     if not output_json:
-        print_info(f"Modelo: {args.model} | Idioma: {args.language} | Device: {hardware.get_device_info()}")
+        print_info(f"Modelo: {args.model} | Idioma: {args.language} | Device: {engine.hardware.get_device_info()}")
         print()
 
+    options = TranscriptionOptions(
+        model=args.model, language=args.language, hotwords=args.vocabulary,
+        diarize=diarizer is not None, num_speakers=args.speakers,
+    )
     results = []
+    used: set = set()
 
-    for file_path in args.files:
-        path = Path(file_path)
-
-        if not path.exists():
-            if output_json:
-                results.append({'file': str(path), 'error': 'Arquivo não encontrado'})
-            else:
-                print_error(f"Arquivo não encontrado: {path}")
-            continue
-
+    for path in files:
         if not output_json:
             print_info(f"Processando: {path.name}")
-
         try:
-            # Transcrever
-            result = asyncio.run(engine.transcribe_async(
-                str(path), args.model, args.language
-            ))
+            result = _transcribe_file(engine, path, options, diarizer, output_json)
+            output_file = _output_file(args.output, path, args.format, several, used)
 
-            if args.diarize and diarizer and diarizer.available:
-                speaker_segments = diarizer.process_diarization(str(path))
-                if speaker_segments:
-                    result['segments'] = diarizer.merge_with_transcription(
-                        result.get('segments', []),
-                        speaker_segments,
-                    )
-                    result['speaker_stats'] = diarizer.get_speaker_statistics(result['segments'])
-                    result['diarization_enabled'] = True
-                else:
-                    result['diarization_enabled'] = False
-
-            if result:
-                # Salvar resultado
-                if args.output:
-                    output_path = Path(args.output)
-                    if output_path.is_dir():
-                        output_file = output_path / f"{path.stem}.{args.format}"
-                    else:
-                        output_file = output_path
-                else:
-                    output_file = path.with_suffix(f'.{args.format}')
-
-                # Formatar saída
-                if args.format == 'json':
-                    output_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-                elif args.format == 'srt':
-                    srt_content = _format_srt(result.get('segments', []))
-                    output_file.write_text(srt_content, encoding='utf-8')
-                elif args.format == 'vtt':
-                    vtt_content = _format_vtt(result.get('segments', []))
-                    output_file.write_text(vtt_content, encoding='utf-8')
-                else:  # txt
-                    if args.timestamps and result.get('segments'):
-                        lines = []
-                        for seg in result['segments']:
-                            start = seg.get('start', 0)
-                            end = seg.get('end', start)
-                            speaker = seg.get('speaker')
-                            prefix = f"[{start:.2f}s - {end:.2f}s]"
-                            if speaker:
-                                prefix += f" [{speaker}]"
-                            lines.append(f"{prefix} {seg.get('text', '').strip()}".strip())
-                        output_file.write_text("\n".join(lines), encoding='utf-8')
-                    else:
-                        output_file.write_text(result['text'], encoding='utf-8')
-
-                if output_json:
-                    results.append({
-                        'file': str(path),
-                        'output': str(output_file),
-                        'duration': result.get('processing_time', 0),
-                        'text_length': len(result.get('text', ''))
-                    })
-                else:
-                    print_success(f"Salvo: {output_file} ({result.get('processing_time', 0):.1f}s)")
-
-                # Embutir legenda no vídeo se solicitado
-                if embed_subtitle and subtitle_embedder and is_video_file(str(path)):
-                    if not output_json:
-                        print_info(f"Embutindo legenda no vídeo: {path.name}")
-
-                    embed_result = subtitle_embedder(
-                        str(path),
-                        result,
-                        burn_in=getattr(args, 'burn_in', True),
-                        keep_srt=getattr(args, 'keep_srt', True)
-                    )
-
-                    if embed_result.success:
-                        if not output_json:
-                            print_success(f"Legenda embutida: {embed_result.output_path}")
-                        else:
-                            results[-1]['subtitle_embedded'] = embed_result.output_path
-                    else:
-                        if not output_json:
-                            print_error(f"Erro ao embutir legenda: {embed_result.error}")
-                        else:
-                            results[-1]['subtitle_error'] = embed_result.error
+            if args.format == 'json':
+                output_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
             else:
-                raise TranscriptionProcessError(str(path), "Resultado vazio")
+                outcome = get_export_manager().export(
+                    result, output_file, args.format,
+                    include_timestamps=args.timestamps, mode=args.timestamp_mode, interval=args.interval,
+                )
+                if not outcome.success:
+                    raise OSError(outcome.error)
+                output_file = Path(outcome.output_path)
+
+            entry = {
+                'file': str(path),
+                'output': str(output_file),
+                'duration': result.get('processing_time', 0),
+                'text_length': len(result['text']),
+            }
+            results.append(entry)
+            if not output_json:
+                print_success(f"Salvo: {output_file} ({result.get('processing_time', 0):.1f}s)")
+            if result.get('diarization_error'):
+                entry['diarization_error'] = result['diarization_error']
+
+            if embed_subtitle:
+                embedded, error = _embed_subtitle(path, result, args.burn_in, args.keep_srt, output_json)
+                if embedded:
+                    entry['subtitle_embedded'] = embedded
+                elif error:
+                    entry['subtitle_error'] = error
 
         except Exception as e:
-            if output_json:
-                results.append({'file': str(path), 'error': str(e)})
-            else:
+            results.append({'file': str(path), 'error': str(e)})
+            if not output_json:
                 print_error(f"Erro: {path.name}: {e}")
 
+    failed = sum('error' in entry for entry in results)
     if output_json:
-        print(json.dumps({'transcriptions': results}, indent=2))
+        print(json.dumps({'transcriptions': results}, indent=2, ensure_ascii=False))
     else:
         print()
-        print_success(f"Processamento concluído: {len(results)} arquivos")
+        print_info(f"Processamento concluído: {len(results) - failed} de {len(results)} arquivos")
+    return 1 if failed else 0
 
 
 def cmd_analyze(args, output_json: bool = False):
@@ -434,7 +456,7 @@ def cmd_status(args, output_json: bool = False):
     if args.all or args.ollama:
         try:
             import requests
-            response = requests.get('http://localhost:11434/api/tags', timeout=5)
+            response = requests.get('http://127.0.0.1:11434/api/tags', timeout=5)
             if response.ok:
                 models = response.json().get('models', [])
                 status['ollama'] = {
@@ -486,63 +508,6 @@ def cmd_status(args, output_json: bool = False):
                 print_colored("🤖 Ollama: ❌ Não disponível", 'red')
 
 
-def cmd_config(args, output_json: bool = False):
-    """Comando de configuração"""
-    from speech_scribe.core.config_manager import get_config_manager
-
-    manager = get_config_manager()
-
-    if args.action == 'show':
-        config_dict = manager.config.to_dict()
-        if output_json:
-            print(json.dumps(config_dict, indent=2))
-        else:
-            print_header("⚙️  Configurações Atuais")
-            print(json.dumps(config_dict, indent=2))
-
-    elif args.action == 'set':
-        if not args.key or not args.value:
-            print_error("Use: config set --key <chave> --value <valor>")
-            return
-
-        try:
-            manager.set(args.key, args.value)
-            manager.save()
-            print_success(f"Configuração atualizada: {args.key} = {args.value}")
-        except Exception as e:
-            print_error(f"Erro: {e}")
-
-    elif args.action == 'reset':
-        manager.reset_to_defaults()
-        print_success("Configurações resetadas para padrões")
-
-    elif args.action == 'export':
-        if not args.file:
-            print_error("Use: config export --file <arquivo>")
-            return
-        manager.export_config(Path(args.file))
-        print_success(f"Configurações exportadas: {args.file}")
-
-    elif args.action == 'import':
-        if not args.file:
-            print_error("Use: config import --file <arquivo>")
-            return
-        manager.import_config(Path(args.file))
-        print_success(f"Configurações importadas: {args.file}")
-
-
-def _format_srt(segments: List[dict]) -> str:
-    """Formata segmentos em formato SRT"""
-    from speech_scribe.utils.subtitle_formats import format_srt
-    return format_srt(segments)
-
-
-def _format_vtt(segments: List[dict]) -> str:
-    """Formata segmentos em formato VTT"""
-    from speech_scribe.utils.subtitle_formats import format_vtt
-    return format_vtt(segments)
-
-
 def _print_analysis_results(results: dict):
     """Imprime resultados de análise formatados"""
     if 'sentiment' in results:
@@ -571,189 +536,104 @@ def _print_analysis_results(results: dict):
         print()
 
 
-def cmd_batch(args, output_json: bool = False):
+def cmd_batch(args, output_json: bool = False) -> int:
     """Comando de processamento em lote - salva tudo em um único arquivo"""
-    from speech_scribe.core.config import AppConfig
-    from speech_scribe.core.exceptions import TranscriptionProcessError
-    from speech_scribe.core.hardware import ModernHardwareDetector
-    from speech_scribe.core.transcription import IntelligentTranscriptionEngine
+    from speech_scribe.core.timed_text import render
+    from speech_scribe.core.transcription import TranscriptionOptions
 
+    files = _expand_files(args.files)
     if not output_json:
         print_header("📦 Processamento em Lote")
-
-    # Importar embutidor de legendas se necessário
-    embed_subtitle = getattr(args, 'embed_subtitle', False)
-    subtitle_embedder = None
-    if embed_subtitle:
-        try:
-            from speech_scribe.core.subtitle_embedder import check_ffmpeg, embed_subtitle_from_transcription
-            from speech_scribe.core.subtitle_embedder import is_video_file as _is_video
-            if not check_ffmpeg():
-                print_error("FFmpeg não encontrado. Embutir legendas desativado.")
-                embed_subtitle = False
-            else:
-                subtitle_embedder = embed_subtitle_from_transcription
-        except ImportError:
-            embed_subtitle = False
-
-    config = AppConfig()
-    hardware = ModernHardwareDetector()
-    engine = IntelligentTranscriptionEngine(config, hardware)
+    embed_subtitle = _can_embed(args.embed_subtitle, output_json)
+    engine = _create_engine('auto', output_json)
 
     if not output_json:
-        print_info(f"Modelo: {args.model} | Idioma: {args.language} | Device: {hardware.get_device_info()}")
-        print_info(f"Arquivos para processar: {len(args.files)}")
+        print_info(f"Modelo: {args.model} | Idioma: {args.language} | Device: {engine.hardware.get_device_info()}")
+        print_info(f"Arquivos para processar: {len(files)}")
         print()
 
-    # Carregar modelo uma vez para todo o lote
-    import time
-    if not output_json:
-        print_info("Carregando modelo...")
-    model = engine.load_model(args.model)
-    if not model:
-        print_error(f"Falha ao carregar modelo: {args.model}")
-        return
-
-    transcribe_kwargs = {
-        'language': None if args.language == "auto" else args.language,
-        'vad_filter': True,
-        'word_timestamps': True,
-        'beam_size': hardware.optimizations['beam_size'],
-        'best_of': hardware.optimizations['best_of'],
-        'condition_on_previous_text': False,
-    }
-
-    # Coletar transcrições bem-sucedidas e erros
+    options = TranscriptionOptions(model=args.model, language=args.language, hotwords=args.vocabulary)
     transcriptions = []  # [(path, text)]
-    errors = []  # [(path, error)]
     results_json = []
 
-    for file_path in args.files:
-        path = Path(file_path)
-
-        if not path.exists():
-            errors.append((str(path), "Arquivo não encontrado"))
-            if not output_json:
-                print_error(f"Arquivo não encontrado: {path}")
-            continue
-
+    for path in files:
         if not output_json:
             print_info(f"Processando: {path.name}")
-
         try:
-            start_time = time.time()
-            segments_gen, info = model.transcribe(str(path), **transcribe_kwargs)
-            segments_list = list(segments_gen)
-            processing_time = time.time() - start_time
-            full_text = ' '.join([seg.text for seg in segments_list])
-
-            result = {
-                'text': full_text,
-                'segments': [
-                    {'start': seg.start, 'end': seg.end, 'text': seg.text}
-                    for seg in segments_list
-                ],
-                'language': info.language,
-                'duration': info.duration,
-                'processing_time': processing_time,
-                'model_used': args.model,
-                'device_used': hardware.optimizations['device'],
-            }
-
-            if result and result.get('text'):
-                text = result['text']
-                transcriptions.append((str(path), text))
-
-                if not output_json:
-                    print_success(f"Concluído: {path.name} ({result.get('processing_time', 0):.1f}s)")
-
-                # Embutir legenda se solicitado e for vídeo
-                if embed_subtitle and subtitle_embedder and _is_video(str(path)):
-                    if not output_json:
-                        print_info(f"Embutindo legenda: {path.name}")
-                    embed_result = subtitle_embedder(str(path), result, burn_in=True, keep_srt=True)
-                    if embed_result.success:
-                        if not output_json:
-                            print_success(f"Legenda embutida: {embed_result.output_path}")
-                    else:
-                        if not output_json:
-                            print_error(f"Erro legenda: {embed_result.error}")
-
-                results_json.append({
-                    'file': str(path),
-                    'text_length': len(text),
-                    'duration': result.get('processing_time', 0),
-                    'status': 'completed'
-                })
-            else:
-                raise TranscriptionProcessError(str(path), "Resultado vazio")
-
+            result = _transcribe_file(engine, path, options, None, output_json)
         except Exception as e:
-            errors.append((str(path), str(e)))
-            results_json.append({
-                'file': str(path),
-                'error': str(e),
-                'status': 'failed'
-            })
+            results_json.append({'file': str(path), 'error': str(e), 'status': 'failed'})
             if not output_json:
                 print_error(f"Erro em {path.name}: {e}")
-            # Continua processando os próximos arquivos
             continue
 
+        text = result['text']
+        if args.timestamps:
+            text = render(result['segments'], args.timestamp_mode, args.interval)
+        transcriptions.append((str(path), text))
+        entry = {
+            'file': str(path),
+            'text_length': len(result['text']),
+            'duration': result.get('processing_time', 0),
+            'status': 'completed',
+        }
+        results_json.append(entry)
+        if not output_json:
+            print_success(f"Concluído: {path.name} ({result.get('processing_time', 0):.1f}s)")
+        if embed_subtitle:
+            _, error = _embed_subtitle(path, result, True, True, output_json)
+            if error:
+                entry['subtitle_error'] = error
+
     # Salvar transcrições em um único arquivo consolidado
+    output_file = None
     if transcriptions:
-        if args.output:
-            output_path = Path(args.output)
-            if output_path.is_dir():
-                output_file = output_path / f"transcricoes_lote_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
-            else:
-                output_file = output_path
+        name = f"transcricoes_lote_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+        if not args.output:
+            output_file = Path(transcriptions[0][0]).parent / name
+        elif args.output.endswith(('/', '\\')) or Path(args.output).is_dir():
+            output_file = Path(args.output) / name
         else:
-            # Salvar na pasta do primeiro arquivo
-            first_dir = Path(transcriptions[0][0]).parent
-            output_file = first_dir / f"transcricoes_lote_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+            output_file = Path(args.output)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # Montar conteúdo consolidado
         separator = "=" * 60
-        parts = []
-        for file_path, text in transcriptions:
-            parts.append(f"Caminho: {file_path}")
-            parts.append("")
-            parts.append(text.strip())
-            parts.append("")
-            parts.append(separator)
-            parts.append("")
-
-        content = "\n".join(parts)
-        output_file.write_text(content, encoding='utf-8')
-
+        output_file.write_text(
+            "\n".join(f"Caminho: {path}\n\n{text.strip()}\n\n{separator}\n" for path, text in transcriptions),
+            encoding='utf-8',
+        )
         if not output_json:
             print()
             print_success(f"Transcrições salvas em arquivo único: {output_file}")
 
     # Resumo final
+    errors = [entry for entry in results_json if entry['status'] == 'failed']
     if output_json:
         print(json.dumps({
             'batch_results': results_json,
             'summary': {
-                'total': len(args.files),
+                'total': len(files),
                 'completed': len(transcriptions),
                 'errors': len(errors),
-                'output_file': str(output_file) if transcriptions else None
+                'output_file': str(output_file) if output_file else None
             }
         }, indent=2, ensure_ascii=False))
     else:
         print()
         print_colored(f"{'='*40}", 'cyan')
-        print_success(f"Total: {len(args.files)} | Sucesso: {len(transcriptions)} | Erros: {len(errors)}")
-        if errors:
-            print_warning("Arquivos com erro:")
-            for path, error in errors:
-                print_colored(f"   • {Path(path).name}: {error}", 'red')
+        print_info(f"Total: {len(files)} | Sucesso: {len(transcriptions)} | Erros: {len(errors)}")
+        for entry in errors:
+            print_colored(f"   • {Path(entry['file']).name}: {entry['error']}", 'red')
+    return 1 if errors else 0
 
 
 def main():
     """Função principal da CLI"""
+    # Redirecionado para arquivo, o Windows usaria cp1252 e falharia nos emojis
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
+
     parser = create_parser()
     args = parser.parse_args()
 
@@ -765,15 +645,13 @@ def main():
 
     try:
         if args.command in ['transcribe', 't']:
-            cmd_transcribe(args, output_json)
+            return cmd_transcribe(args, output_json)
         elif args.command in ['analyze', 'a']:
             cmd_analyze(args, output_json)
         elif args.command in ['status', 's']:
             cmd_status(args, output_json)
-        elif args.command in ['config', 'c']:
-            cmd_config(args, output_json)
         elif args.command in ['batch', 'b']:
-            cmd_batch(args, output_json)
+            return cmd_batch(args, output_json)
         else:
             parser.print_help()
             return 1

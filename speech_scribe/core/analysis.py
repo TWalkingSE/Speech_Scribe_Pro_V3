@@ -1,5 +1,7 @@
 from typing import Any, Dict, List, Optional
 
+from speech_scribe.core.exceptions import TranscriptionCancelled
+
 
 class SmartAnalyzer:
     """Analisador inteligente com múltiplas ferramentas de IA"""
@@ -56,25 +58,17 @@ class SmartAnalyzer:
 
         return results
 
-    def chat_with_ollama(self, text: str, question: str, model: str = None) -> str:
+    def chat_with_ollama(self, text: str, question: str, model: str = None, **callbacks) -> str:
         """Faz pergunta sobre a transcrição usando Ollama"""
         if not self.ollama_available:
             return "Ollama não está disponível. Verifique se o serviço está rodando (ollama serve)."
 
         try:
-            return self.ollama_analyzer.chat_about_transcription(text, question, model)
+            return self.ollama_analyzer.chat_about_transcription(text, question, model, **callbacks)
+        except TranscriptionCancelled:
+            raise
         except Exception as e:
             return f"Erro ao usar Ollama: {e}"
-
-    def get_ollama_models(self) -> List[str]:
-        """Retorna lista de modelos Ollama disponíveis"""
-        if not self.ollama_available:
-            return []
-
-        try:
-            return self.ollama_analyzer.manager.get_available_models()
-        except Exception:
-            return []
 
     def _analyze_sentiment(self, text: str) -> Dict[str, Any]:
         """Análise de sentimento simplificada"""
